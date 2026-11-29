@@ -1,3 +1,6 @@
+# Local-only notes (not part of the repository)
+CHANGELOG.md
+
 # Build outputs
 bin/
 obj/

@@ -1,7 +1,7 @@
 <Project>
   <!--
     Single source of truth for assembly metadata across every project in the solution.
-    Bump <VersionPrefix> here (and add a section to CHANGELOG.md) for each release.
+    Bump <VersionPrefix> here for each release.
     The four-segment AssemblyVersion/FileVersion is derived automatically.
   -->
   <PropertyGroup>

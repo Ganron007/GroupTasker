@@ -75,7 +75,7 @@ The latest is always at the top. Each release has:
 - `GroupTasker-vX.Y.Z-fxdep-win-x64.zip` — framework-dependent (≈37 MB)
 - `*.md5` — MD5 checksums
 
-Release notes are attached to each GitHub Release; the full version history lives in [CHANGELOG.md](CHANGELOG.md).
+Release notes are attached to each GitHub Release.
 
 ## Usage
 
@@ -108,7 +108,7 @@ tests/
 - A .NET Framework 4.8 launcher shim (`src\GroupTasker.Launcher\`) is published into the output folder as `GroupTasker.exe`. It launches the Avalonia app and (on the framework-dependent build) shows a download-link popup if the .NET 9 runtime is missing.
 - CI: `.github/workflows/ci.yml` (build + test on every PR) and `release.yml` (build + zip + GitHub Release on every `v*` tag).
 - When publishing for a RID (`-r win-x64`), let `dotnet publish` build with that RID — do not combine it with `--no-build` after a non-RID solution build, or the app's own outputs will be missing. The release workflow checks every publish's exit code and verifies both executables before zipping.
-- Version is managed in `Directory.Build.props`; update it and add a section to `CHANGELOG.md` for each release.
+- Version is managed in `Directory.Build.props`; bump it for each release.
 
 ## License
 
