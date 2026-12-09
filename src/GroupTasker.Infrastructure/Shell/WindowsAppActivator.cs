@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using GroupTasker.Domain.Interfaces;
 
@@ -33,6 +34,7 @@ public sealed class WindowsAppActivator : IAppActivator
     private static readonly Guid CLSID_ApplicationActivationManager =
         new("45BA127D-10A8-46EA-8AB7-56EA9078943C");
 
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "IApplicationActivationManager coclass is activated by CLSID from the COM registry at runtime.")]
     public bool ActivateByAumi(string appUserModelId)
     {
         if (string.IsNullOrWhiteSpace(appUserModelId)) return false;
@@ -65,6 +67,8 @@ public sealed class WindowsAppActivator : IAppActivator
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Shell.Application coclass is activated from the COM registry by ProgID at runtime.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     public string? TryGetAumiFromLink(string lnkPath)
     {
         if (string.IsNullOrWhiteSpace(lnkPath) || !File.Exists(lnkPath)) return null;

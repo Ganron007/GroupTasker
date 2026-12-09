@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using GroupTasker.Domain;
@@ -376,6 +377,8 @@ public sealed class WindowsShortcutService : IShortcutService
     /// Try Windows' "Pin to taskbar" verb. Removed in Win10/11 in many SKUs, so callers must
     /// handle the <c>false</c> path gracefully (the .lnk is still on disk, just not pinned).
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Shell.Application coclass is activated from the COM registry by ProgID at runtime, not trimmer-visible managed code.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members are resolved by the COM runtime, not reflection over trimmed managed assemblies.")]
     public bool PinToTaskbar(DomainGroup group, string launcherPath)
     {
         object? shellApp = null, folder = null, items = null, item = null, verbs = null;

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Collections.Concurrent;
 using System.Drawing;
 using System.Reflection;
@@ -322,6 +323,8 @@ public sealed class IconExtractor
         path.StartsWith("shell:appsFolder", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Resolve a store app .lnk to its AppUserModelId-style path via late-bound Shell.Application.</summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Shell.Application coclass is activated from the COM registry by ProgID at runtime.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     private static string ResolveStoreLinkTarget(string lnkPath)
     {
         object? shellApp = null, folder = null, items = null, item = null, link = null, targetObj = null;
@@ -366,6 +369,7 @@ public sealed class IconExtractor
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     private static object? Invoke(object target, string method, params object[] args) =>
         target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
 

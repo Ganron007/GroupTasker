@@ -14,16 +14,10 @@ namespace GroupTasker.Infrastructure.Data;
 /// </summary>
 public sealed class JsonGroupRepository : IGroupRepository
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        // Write enums as string names going forward (so a future ordinal reshuffle
-        // can't silently re-classify existing entries). Reads still accept the legacy
-        // integer form via JsonStringEnumConverter's default allowIntegerValues=true,
-        // so existing group.json files continue to deserialise correctly.
-        Converters = { new JsonStringEnumConverter() }
-    };
+    // Serialization goes through the source-generated GroupJsonContext
+    // (camelCase + string enums, matching the historical on-disk format:
+    // string enum names survive future ordinal reshuffles, and legacy
+    // integer enum values still read back via allowIntegerValues).
 
     private readonly IConfigPathProvider _paths;
     private readonly ILogger _logger;
@@ -82,7 +76,7 @@ public sealed class JsonGroupRepository : IGroupRepository
                 try
                 {
                     var existingJson = await File.ReadAllTextAsync(finalPath, ct).ConfigureAwait(false);
-                    var existing = JsonSerializer.Deserialize<Group>(existingJson, JsonOptions);
+                    var existing = JsonSerializer.Deserialize(existingJson, GroupJsonContext.Default.Group);
                     if (existing is not null && existing.ModifiedAt > group.ModifiedAt)
                     {
                         throw new InvalidOperationException(
@@ -102,7 +96,7 @@ public sealed class JsonGroupRepository : IGroupRepository
             var tmpPath = finalPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var json = JsonSerializer.Serialize(group, JsonOptions);
+                var json = JsonSerializer.Serialize(group, GroupJsonContext.Default.Group);
                 await File.WriteAllTextAsync(tmpPath, json, ct).ConfigureAwait(false);
                 // Atomic swap so partial writes can never leave a half-written group.json behind.
                 File.Move(tmpPath, finalPath, overwrite: true);
@@ -158,7 +152,7 @@ public sealed class JsonGroupRepository : IGroupRepository
             try
             {
                 var json = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
-                return JsonSerializer.Deserialize<Group>(json, JsonOptions);
+                return JsonSerializer.Deserialize(json, GroupJsonContext.Default.Group);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 2)

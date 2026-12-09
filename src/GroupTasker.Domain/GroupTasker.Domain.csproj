@@ -1,9 +1,17 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+
+  <!-- STJ source-generated contexts in these assemblies need access to
+       Group.Shortcuts' internal setter (private setters are invisible to
+       the generator, which breaks trimmed serialization). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="GroupTasker.Infrastructure" />
+    <InternalsVisibleTo Include="GroupTasker.Application" />
+  </ItemGroup>
 
 </Project>

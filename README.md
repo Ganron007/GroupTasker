@@ -38,8 +38,8 @@ A Windows taskbar group launcher — pin app groups to your taskbar and launch m
 ## Requirements
 
 - Windows 10 1809+ (or Windows 11)
-- [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) (to build)
-- For the framework-dependent release build: [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0) on the target machine. The self-contained build bundles the runtime.
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (to build)
+- No runtime install needed to *run* a release build: the self-contained zip bundles the .NET 10 runtime (since v1.8.0 the only published variant).
 
 ## Quick start
 
@@ -54,16 +54,12 @@ dotnet build src\GroupTasker.UI\GroupTasker.UI.csproj
 # Run
 dotnet run --project src\GroupTasker.UI\GroupTasker.UI.csproj
 
-# Publish self-contained (bundles the .NET 9 runtime — ~109 MB; runs on any Windows 10/11 x64)
+# Publish self-contained (bundles the .NET 10 runtime; ~48 MB zip after
+# stripping PDBs; runs on any Windows 10/11 x64 with nothing to install)
 dotnet publish src\GroupTasker.UI\GroupTasker.UI.csproj -c Release -r win-x64 --self-contained true -o out\GroupTasker
-dotnet publish src\GroupTasker.Launcher\GroupTasker.Launcher.csproj -c Release -o out\GroupTasker
-
-# Publish framework-dependent (~37 MB; target needs .NET 9 Desktop Runtime)
-dotnet publish src\GroupTasker.UI\GroupTasker.UI.csproj -c Release -r win-x64 --no-self-contained -o out\GroupTasker
-dotnet publish src\GroupTasker.Launcher\GroupTasker.Launcher.csproj -c Release -o out\GroupTasker
 ```
 
-The published folder is run with `GroupTasker.exe` — that's a .NET Framework 4.8 launcher shim that ensures the .NET 9 Desktop Runtime is present before launching `GroupTasker.App.exe` (the Avalonia app). On the framework-dependent build, the shim shows a download link popup if the runtime is missing.
+Run `GroupTasker.App.exe` from the published folder. (Pre-v1.8.0 releases also shipped a .NET Framework launcher shim + framework-dependent variant; both retired — the shim project remains in the repo but is no longer published.)
 
 ## Releases
 
@@ -71,8 +67,7 @@ Pre-built zips + release notes are attached to every GitHub Release at:
 **https://github.com/Ganron007/GroupTasker/releases**
 
 The latest is always at the top. Each release has:
-- `GroupTasker-vX.Y.Z-win-x64.zip` — self-contained (≈109 MB)
-- `GroupTasker-vX.Y.Z-fxdep-win-x64.zip` — framework-dependent (≈37 MB)
+- `GroupTasker-vX.Y.Z-win-x64.zip` — self-contained (≈48 MB, .NET 10 runtime bundled, nothing to install)
 - `*.md5` — MD5 checksums
 
 Release notes are attached to each GitHub Release.
@@ -93,21 +88,20 @@ src/
 ├── GroupTasker.Domain/        — Core entities, interfaces
 ├── GroupTasker.Application/   — Orchestration services
 ├── GroupTasker.Infrastructure/ — COM interop, icon extraction, persistence, Win32 P/Invoke
-├── GroupTasker.UI/            — Avalonia desktop UI (views + view-models)
-└── GroupTasker.Launcher/      — .NET Framework 4.8 launcher shim (ensures .NET 9 runtime is present)
+├── GroupTasker.UI/            — Avalonia desktop UI (views + view-models + Avalonia tray icon)
+└── GroupTasker.Launcher/      — legacy .NET Framework 4.8 shim (no longer published since v1.8.0)
 tests/
 └── GroupTasker.UnitTests/     — xUnit unit tests (139 tests)
 ```
 
 ## Build notes
 
-- Built with Avalonia 12.0.2 and .NET 9
+- Built with Avalonia 12.0.2 and .NET 10 (LTS)
 - Uses Clean Architecture (Domain → Application → Infrastructure → UI)
-- Self-contained publish: `--self-contained true` bundles the .NET 9 runtime (≈109 MB). No trimming — COM interop breaks under `PublishTrimmed`.
-- Framework-dependent publish: `--no-self-contained` for a smaller footprint (≈37 MB); requires the .NET 9 Desktop Runtime on the target machine.
-- A .NET Framework 4.8 launcher shim (`src\GroupTasker.Launcher\`) is published into the output folder as `GroupTasker.exe`. It launches the Avalonia app and (on the framework-dependent build) shows a download-link popup if the .NET 9 runtime is missing.
-- CI: `.github/workflows/ci.yml` (build + test on every PR) and `release.yml` (build + zip + GitHub Release on every `v*` tag).
-- When publishing for a RID (`-r win-x64`), let `dotnet publish` build with that RID — do not combine it with `--no-build` after a non-RID solution build, or the app's own outputs will be missing. The release workflow checks every publish's exit code and verifies both executables before zipping.
+- Single-variant distribution since v1.8.0: self-contained multi-file publish only (≈48 MB zip, PDBs stripped). No runtime install, no launcher shim in the zip. Trimming is intentionally off: built-in RCW COM marshaling breaks under `PublishTrimmed` (verified empirically — wrong data and a process crash in `IShellLinkW` calls); revisit after migrating typed COM to source-generated COM and replacing IDispatch `Shell.Application` automation. JSON persistence already uses source-generated contexts.
+- The tray icon is Avalonia's built-in `TrayIcon` (UI project); WinForms was removed in v1.8.0, which also dropped the WindowsDesktop framework reference (~90 MB saved).
+- CI: `.github/workflows/ci.yml` (build + test on every PR) and `release.yml` (build + zip + GitHub Release on every `v*` tag; verifies the tag matches `Directory.Build.props` before packaging).
+- When publishing for a RID (`-r win-x64`), let `dotnet publish` build with that RID — do not combine it with `--no-build` after a non-RID solution build, or the app's own outputs will be missing. The release workflow checks every publish's exit code and verifies the app executable before zipping. Always publish into a *clean* output directory — overlaying different publish modes into one folder corrupts the runtime set.
 - Version is managed in `Directory.Build.props`; bump it for each release.
 
 ## License

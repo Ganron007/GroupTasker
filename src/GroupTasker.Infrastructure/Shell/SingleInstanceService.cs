@@ -29,6 +29,8 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
     private Task? _listenerTask;
+    private readonly HashSet<Task> _clientHandlers = [];
+    private readonly object _clientHandlersGate = new();
 
     public event Action<string>? OnShowGroup;
 
@@ -64,7 +66,11 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
                 // not block the listener from accepting the next click.
                 var connected = server;
                 server = null;
-                _ = HandleClientAsync(connected, ct);
+                var handler = HandleClientAsync(connected, ct);
+                lock (_clientHandlersGate) _clientHandlers.Add(handler);
+                _ = handler.ContinueWith(
+                    _ => { lock (_clientHandlersGate) _clientHandlers.Remove(handler); },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
             catch (OperationCanceledException)
             {
@@ -168,6 +174,18 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
             try { await _listenerTask.ConfigureAwait(false); }
             catch { /* the loop swallowed any meaningful error already */ }
         }
+
+        // Also drain in-flight client handlers: a handler still holding a
+        // pipe instance after dispose could accept (and drop) the next
+        // server's connections — observed as cross-test interference.
+        Task[] handlers;
+        lock (_clientHandlersGate) handlers = _clientHandlers.ToArray();
+        if (handlers.Length > 0)
+        {
+            try { await Task.WhenAll(handlers).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch { /* timeout/cancelled: streams dispose with their handlers */ }
+        }
+
         _cts.Dispose();
     }
 

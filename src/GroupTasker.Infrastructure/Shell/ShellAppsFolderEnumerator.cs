@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using GroupTasker.Domain.Entities;
 using GroupTasker.Domain.Interfaces;
@@ -20,6 +21,8 @@ namespace GroupTasker.Infrastructure.Shell;
 /// </summary>
 public sealed class ShellAppsFolderEnumerator : IStoreAppEnumerator
 {
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Shell.Application coclass is activated from the COM registry by ProgID at runtime.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     public IReadOnlyList<DiscoveredApp> Enumerate()
     {
         var results = new List<DiscoveredApp>();
@@ -79,6 +82,7 @@ public sealed class ShellAppsFolderEnumerator : IStoreAppEnumerator
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     private static DiscoveredApp? TryReadItem(object item)
     {
         try
@@ -129,6 +133,7 @@ public sealed class ShellAppsFolderEnumerator : IStoreAppEnumerator
     /// Iterate a COM collection (Shell.FolderItems) by index. Callers own
     /// releasing each yielded item (see ComRelease).
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     private static IEnumerable<object> EnumerateCom(object items)
     {
         var itemsType = items.GetType();

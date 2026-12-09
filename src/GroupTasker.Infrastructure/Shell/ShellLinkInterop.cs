@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -95,6 +96,7 @@ public static class ShellLinkInterop
     /// (tray) process — otherwise the active-window indicator always points at
     /// whichever group launched the process first.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2050", Justification = "IPropertyStore is our own COM interface rooted by this call site; BuiltInComInteropSupport marshals it at runtime.")]
     public static void SetWindowAppUserModelId(IntPtr hwnd, string appUserModelId)
     {
         if (hwnd == IntPtr.Zero || string.IsNullOrEmpty(appUserModelId)) return;

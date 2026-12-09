@@ -3,15 +3,21 @@
     <OutputType>WinExe</OutputType>
     <AssemblyName>GroupTasker.App</AssemblyName>
     <ApplicationIcon>Assets\grouptasker.ico</ApplicationIcon>
-    <TargetFramework>net9.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
-    <!-- Enable WinForms so we can use System.Windows.Forms.NotifyIcon for the
-         system tray icon. The Avalonia UI is independent of WinForms; the two
-         coexist. The tray icon is a non-visual native control so there's no
-         rendering conflict. -->
-    <UseWindowsForms>true</UseWindowsForms>
+    <!-- Trimming is deliberately OFF for now. Empirically (trimmed harness,
+         .NET 10, full and partial modes), built-in RCW COM marshaling breaks
+         under trimming: SetWorkingDirectory throws E_INVALIDARG and
+         GetWorkingDirectory crashes the process (0xC0000005). WinForms
+         removal (Avalonia TrayIcon) already cut the publish ~298MB -> ~208MB
+         with zero COM risk. Revisit full trimming only after migrating typed
+         COM to source-generated COM and retiring/replacing the IDispatch
+         Shell.Application automation (no source-gen path exists for it).
+         BuiltInComInteropSupport stays on for the shell COM activation we do. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <!-- Pre-declare the RIDs we publish for. Without this, `dotnet restore` doesn't
          add the win-x64 target to the assets file, and the subsequent
          `dotnet publish` step with a runtime in CI fails with NETSDK1047. -->

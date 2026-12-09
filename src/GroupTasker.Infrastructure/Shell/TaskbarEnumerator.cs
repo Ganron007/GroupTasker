@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -370,6 +371,8 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
     /// (Replaces separate TryGetAumiFromLink + TryReadShortcutTarget passes
     /// that each created a Shell.Application and leaked its object graph.)
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Shell.Application coclass is activated from the COM registry by ProgID at runtime.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "IDispatch automation over COM objects; members resolved by the COM runtime.")]
     private static (string? Aumi, string? ExePath) TryReadPinnedLink(string lnkPath)
     {
         object? shellApp = null, folder = null, items = null, item = null, link = null;

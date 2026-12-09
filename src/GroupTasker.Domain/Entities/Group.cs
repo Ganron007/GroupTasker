@@ -49,7 +49,9 @@ public sealed class Group
     public List<Shortcut> Shortcuts
     {
         get => _shortcuts;
-        private set => _shortcuts = value?.Where(s => s is not null).ToList() ?? [];
+        // internal (not private) so the STJ source generators in
+        // Infrastructure/Application can see the setter under trimming.
+        internal set => _shortcuts = value?.Where(s => s is not null).ToList() ?? [];
     }
 
     public DateTime CreatedAt { get; init; } = DateTime.UtcNow;

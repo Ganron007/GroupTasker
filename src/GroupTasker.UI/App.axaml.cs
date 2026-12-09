@@ -152,7 +152,7 @@ public partial class App : Avalonia.Application
         services.AddSingleton<IHotkeyService>(sp => new HotkeyService(
             sp.GetRequiredService<ILogger>()));
 
-        services.AddSingleton<ITrayIconService>(sp => new TrayIconService(
+        services.AddSingleton<ITrayIconService>(sp => new AvaloniaTrayIconService(
             sp.GetRequiredService<ILogger>()));
 
         services.AddSingleton<GroupService>(sp => new GroupService(

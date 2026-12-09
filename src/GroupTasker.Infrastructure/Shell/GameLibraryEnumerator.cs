@@ -553,7 +553,7 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             EpicManifest? manifest;
             try
             {
-                manifest = JsonSerializer.Deserialize<EpicManifest>(File.ReadAllText(item), EpicJsonOptions);
+                manifest = JsonSerializer.Deserialize(File.ReadAllText(item), EpicManifestJsonContext.Default.EpicManifest);
             }
             catch
             {
@@ -590,14 +590,7 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
         }
     }
 
-    private static readonly JsonSerializerOptions EpicJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-    private sealed class EpicManifest
-    {
-        public string? DisplayName { get; set; }
-        public string? InstallLocation { get; set; }
-        public string? LaunchExecutable { get; set; }
-    }
 
     // ── GOG ─────────────────────────────────────────────────────────
 
@@ -650,4 +643,15 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             }
         }
     }
+}
+
+[System.Text.Json.Serialization.JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
+[System.Text.Json.Serialization.JsonSerializable(typeof(EpicManifest))]
+internal partial class EpicManifestJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
+
+internal sealed class EpicManifest
+{
+    public string? DisplayName { get; set; }
+    public string? InstallLocation { get; set; }
+    public string? LaunchExecutable { get; set; }
 }

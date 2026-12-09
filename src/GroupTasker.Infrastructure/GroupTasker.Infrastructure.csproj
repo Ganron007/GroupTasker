@@ -1,24 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <!-- Enable WinForms so TrayIconService can use System.Windows.Forms.NotifyIcon.
-         The infrastructure project is Windows-only and has no UI of its own;
-         this only brings in the NotifyIcon + ContextMenuStrip types. -->
-    <UseWindowsForms>true</UseWindowsForms>
+    <!-- No WindowsDesktop framework reference: the tray icon now lives in
+         the UI project (Avalonia TrayIcon), so publishes no longer drag in
+         WinForms/WPF assemblies. System.Drawing (icon extraction) comes
+         from its standalone package below instead. -->
   </PropertyGroup>
-
-  <ItemGroup>
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
-  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\GroupTasker.Domain\GroupTasker.Domain.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="10.0.0" />
     <PackageReference Include="Serilog" Version="4.3.1" />
     <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />

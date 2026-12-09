@@ -7,12 +7,8 @@ namespace GroupTasker.Infrastructure.Shell;
 
 public sealed class LauncherSettingsService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Converters = { new HotkeyBindingJsonConverter() }
-    };
+    // Serialization via the source-generated LauncherSettingsJsonContext
+    // (camelCase + hotkey converter), trimming-safe.
 
     private readonly string _filePath;
     private readonly ILogger _logger;
@@ -38,7 +34,7 @@ public sealed class LauncherSettingsService
                 if (File.Exists(_filePath))
                 {
                     var json = File.ReadAllText(_filePath);
-                    return JsonSerializer.Deserialize<LauncherSettings>(json, JsonOptions)
+                    return JsonSerializer.Deserialize(json, LauncherSettingsJsonContext.Default.LauncherSettings)
                            ?? new LauncherSettings();
                 }
                 return new LauncherSettings();
@@ -71,7 +67,7 @@ public sealed class LauncherSettingsService
                 var tmp = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    var json = JsonSerializer.Serialize(settings, JsonOptions);
+                    var json = JsonSerializer.Serialize(settings, LauncherSettingsJsonContext.Default.LauncherSettings);
                     File.WriteAllText(tmp, json);
                     File.Move(tmp, _filePath, overwrite: true);
                 }

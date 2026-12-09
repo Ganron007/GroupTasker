@@ -338,11 +338,7 @@ public sealed class GroupService
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
         var groups = await _repository.GetAllAsync(ct);
-        var json = System.Text.Json.JsonSerializer.Serialize(groups, new System.Text.Json.JsonSerializerOptions
-        {
-            WriteIndented = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        });
+        var json = System.Text.Json.JsonSerializer.Serialize(groups.ToList(), ExportJsonContext.Default.ListGroup);
 
         // Atomic: a cancelled/truncated write must not destroy a previous
         // good backup at the same path.
@@ -366,15 +362,12 @@ public sealed class GroupService
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
         var json = await File.ReadAllTextAsync(filePath, ct);
-        var groups = System.Text.Json.JsonSerializer.Deserialize<List<Group>>(json, new System.Text.Json.JsonSerializerOptions
-        {
-            // Accept both PascalCase (export) and camelCase (repository
-            // files / hand-edited backups). Without this, camelCase input
-            // silently deserializes to default groups with no shortcuts
-            // and the corruption is persisted as a "successful" import.
-            PropertyNameCaseInsensitive = true,
-            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-        });
+        // ImportJsonContext is case-insensitive: accepts both PascalCase
+        // (export) and camelCase (repository files / hand-edited backups).
+        // Without this, camelCase input silently deserializes to default
+        // groups with no shortcuts and the corruption is persisted as a
+        // "successful" import.
+        var groups = System.Text.Json.JsonSerializer.Deserialize(json, ImportJsonContext.Default.ListGroup);
 
         if (groups is null) return 0;
 
