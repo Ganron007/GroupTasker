@@ -16,11 +16,15 @@ namespace GroupTasker.Infrastructure.Shell;
 /// </summary>
 public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
 {
-    private static readonly string PipeName = "GroupTasker-Launcher-" + UserSuffix;
-    private const int MaxPayloadBytes = 4 * 1024;
-
+    // ORDER MATTERS: static initializers run in textual order. UserSuffix
+    // must be initialized before PipeName reads it — previously PipeName
+    // captured null and every user shared the "GroupTasker-Launcher-"
+    // pipe, silently voiding the per-user isolation.
     private static readonly string UserSuffix =
         System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? "anon";
+
+    private static readonly string PipeName = "GroupTasker-Launcher-" + UserSuffix;
+    private const int MaxPayloadBytes = 4 * 1024;
 
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
@@ -33,35 +37,72 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
         _logger = logger ?? NullLogger.Instance;
     }
 
+    private static readonly TimeSpan ClientReadTimeout = TimeSpan.FromSeconds(3);
+
     public void Start()
     {
-        _listenerTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        // Idempotent: a second call must not spawn a competing listener
+        // that overwrites _listenerTask (leaking the first loop).
+        _listenerTask ??= Task.Run(() => ListenLoopAsync(_cts.Token));
     }
 
     private async Task ListenLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
+            NamedPipeServerStream? server = null;
             try
             {
-                using var server = new NamedPipeServerStream(
+                server = new NamedPipeServerStream(
                     PipeName, PipeDirection.In,
                     maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
-                var groupName = await ReadFramedStringAsync(server, ct).ConfigureAwait(false);
-                if (!string.IsNullOrEmpty(groupName))
-                    OnShowGroup?.Invoke(groupName);
+                // Handle each client concurrently: one stalled client must
+                // not block the listener from accepting the next click.
+                var connected = server;
+                server = null;
+                _ = HandleClientAsync(connected, ct);
             }
             catch (OperationCanceledException)
             {
+                server?.Dispose();
                 break;
             }
             catch (Exception ex)
             {
+                server?.Dispose();
                 _logger.Error(ex, "Named pipe listener encountered an error");
+                try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task HandleClientAsync(NamedPipeServerStream server, CancellationToken ct)
+    {
+        using (server)
+        {
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(ClientReadTimeout);
+                var groupName = await ReadFramedStringAsync(server, timeoutCts.Token).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(groupName))
+                {
+                    try { OnShowGroup?.Invoke(groupName); }
+                    catch (Exception ex) { _logger.Error(ex, "OnShowGroup handler threw"); }
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                _logger.Warning("Named pipe client timed out mid-message");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Named pipe client handling failed");
             }
         }
     }
@@ -97,7 +138,7 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
     /// Returns true if delivered (we should exit), false if no server responded (we
     /// should become the primary instance).
     /// </summary>
-    public static bool TryActivate(string groupName, ILogger? logger = null)
+    public static bool TryActivate(string groupName, ILogger? logger = null, int connectTimeoutMs = 1000)
     {
         var log = logger ?? NullLogger.Instance;
         try
@@ -105,7 +146,7 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
             var payload = Encoding.UTF8.GetBytes(groupName);
             if (payload.Length > MaxPayloadBytes) return false;
             using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
-            client.Connect(1000);
+            client.Connect(connectTimeoutMs);
             var header = BitConverter.GetBytes(payload.Length);
             client.Write(header, 0, header.Length);
             client.Write(payload, 0, payload.Length);

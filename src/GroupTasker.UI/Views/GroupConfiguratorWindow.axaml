@@ -89,7 +89,8 @@
                                         Tag="{Binding}"
                                         PointerPressed="OnShortcutPointerPressed"
                                         PointerMoved="OnShortcutPointerMoved"
-                                        PointerReleased="OnShortcutPointerReleased">
+                                        PointerReleased="OnShortcutPointerReleased"
+                                        PointerCaptureLost="OnShortcutCaptureLost">
                                 <Grid ColumnDefinitions="Auto,*,Auto,Auto">
                                     <TextBlock Grid.Column="0" Text="⠿"
                                                FontSize="16" Foreground="#5A5A5A"

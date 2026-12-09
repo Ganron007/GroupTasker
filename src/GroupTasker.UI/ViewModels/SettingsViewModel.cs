@@ -23,6 +23,7 @@ public partial class SettingsViewModel : ViewModelBase
     private readonly IHotkeyService _hotkeyService;
     private readonly IGroupRepository _repository;
     private readonly ILogger _logger;
+    private readonly Action? _trayStateChanged;
 
     [ObservableProperty] private string? _primaryGroupId;
     [ObservableProperty] private string _hotkeyText = string.Empty;
@@ -36,29 +37,39 @@ public partial class SettingsViewModel : ViewModelBase
         LauncherSettingsService settingsService,
         IHotkeyService hotkeyService,
         IGroupRepository repository,
-        ILogger logger)
+        ILogger logger,
+        Action? trayStateChanged = null)
     {
         _settingsService = settingsService;
         _hotkeyService = hotkeyService;
         _repository = repository;
         _logger = logger;
+        _trayStateChanged = trayStateChanged;
     }
 
     /// <summary>Load current settings + populate the group dropdown. Call once when the dialog opens.</summary>
     public async Task LoadAsync()
     {
-        var settings = _settingsService.Load();
-        PrimaryGroupId = settings.PrimaryGroupId?.ToString();
-        HotkeyText = settings.PrimaryGroupHotkey?.ToString() ?? string.Empty;
-        ShowInTray = settings.ShowInTray ?? true;
-        // Registry is the truth for auto-start; the settings file has
-        // historically been saved claiming a state the registry write
-        // never achieved.
-        StartWithWindows = StartupService.IsAutoStartEnabled();
+        try
+        {
+            var settings = _settingsService.Load();
+            PrimaryGroupId = settings.PrimaryGroupId?.ToString();
+            HotkeyText = settings.PrimaryGroupHotkey?.ToString() ?? string.Empty;
+            ShowInTray = settings.ShowInTray ?? true;
+            // Registry is the truth for auto-start; the settings file has
+            // historically been saved claiming a state the registry write
+            // never achieved.
+            StartWithWindows = StartupService.IsAutoStartEnabled();
 
-        var groups = await _repository.GetAllAsync();
-        AvailableGroups = new ObservableCollection<GroupOption>(
-            groups.Select(g => new GroupOption(g.Id.ToString(), g.Name)));
+            var groups = await _repository.GetAllAsync();
+            AvailableGroups = new ObservableCollection<GroupOption>(
+                groups.Select(g => new GroupOption(g.Id.ToString(), g.Name)));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to load settings");
+            ErrorMessage = $"Failed to load settings: {ex.Message}";
+        }
     }
 
     [RelayCommand]
@@ -119,6 +130,10 @@ public partial class SettingsViewModel : ViewModelBase
         {
             hotkeyError = $"Saved, but could not register hotkey '{newHotkey}' — it may be in use by another app. Disable it there and try again.";
         }
+
+        // Apply tray visibility + primary-group menu state immediately
+        // instead of waiting for a restart.
+        _trayStateChanged?.Invoke();
 
         ErrorMessage = hotkeyError is not null && autoStartError is not null
             ? hotkeyError + " " + autoStartError

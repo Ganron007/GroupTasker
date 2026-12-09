@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -30,6 +31,8 @@ public partial class App : Avalonia.Application
     internal static IServiceProvider? Services { get; private set; }
 
     private SingleInstanceService? _singleInstance;
+    private Mutex? _instanceMutex;
+    private bool _ownsInstanceMutex;
     private LauncherSettingsService? _settingsService;
     private IHotkeyService? _hotkeyService;
     private ITrayIconService? _trayService;
@@ -82,10 +85,14 @@ public partial class App : Avalonia.Application
 
             desktop.Exit += async (_, _) =>
             {
+                _trayService?.Dispose();
+                _hotkeyService?.Dispose();
                 if (_singleInstance is not null)
                     await _singleInstance.DisposeAsync();
-                _hotkeyService?.Dispose();
-                _trayService?.Dispose();
+                try { if (_ownsInstanceMutex) _instanceMutex?.ReleaseMutex(); } catch { /* not owned */ }
+                _instanceMutex?.Dispose();
+                try { (_provider?.GetService<ILogger>() as IDisposable)?.Dispose(); } catch { /* flush best effort */ }
+                (_provider as IDisposable)?.Dispose();
             };
         }
 
@@ -116,9 +123,9 @@ public partial class App : Avalonia.Application
         services.AddSingleton<IStoreAppEnumerator, ShellAppsFolderEnumerator>();
         services.AddSingleton<IGameLibraryEnumerator, GameLibraryEnumerator>();
         services.AddSingleton<ITaskbarEnumerator>(sp => new TaskbarEnumerator(
-            sp.GetRequiredService<IAppActivator>(),
             sp.GetRequiredService<IStoreAppEnumerator>(),
-            sp.GetRequiredService<IGameLibraryEnumerator>()));
+            sp.GetRequiredService<IGameLibraryEnumerator>(),
+            sp.GetRequiredService<ILogger>()));
         services.AddSingleton<IIconCacheService>(sp => new IconCacheService(
             sp.GetRequiredService<IconExtractor>(),
             sp.GetRequiredService<ILiveAppResolver>(),
@@ -159,7 +166,14 @@ public partial class App : Avalonia.Application
         // VMs are constructor-injected so production code never needs to reach into
         // App.Services. The string-arg LauncherViewModel uses a delegate-factory so
         // the group name can be supplied at runtime.
-        services.AddTransient<MainWindowViewModel>();
+        services.AddTransient<MainWindowViewModel>(sp => new MainWindowViewModel(
+            sp.GetRequiredService<GroupService>(),
+            sp.GetRequiredService<GroupConfiguratorViewModelFactory>(),
+            sp.GetRequiredService<LauncherSettingsService>(),
+            sp.GetRequiredService<IHotkeyService>(),
+            sp.GetRequiredService<IGroupRepository>(),
+            sp.GetRequiredService<ILogger>(),
+            RefreshRuntimeTrayState));
         services.AddTransient<GroupConfiguratorViewModelFactory>();
         services.AddTransient<Func<string, LauncherViewModel>>(sp =>
             name => new LauncherViewModel(
@@ -188,8 +202,42 @@ public partial class App : Avalonia.Application
         desktop.MainWindow = _configuratorWindow;
     }
 
+    /// <summary>
+    /// Claim the per-user instance mutex. Only the owner may listen on the
+    /// pipe, show the tray icon, or register the hotkey — without this, two
+    /// near-simultaneous launches both became servers (the pipe allows
+    /// multiple instances), leaving duplicate tray icons and a dead hotkey
+    /// in one of the processes. Held for the process lifetime; the OS
+    /// releases it on exit (and a crashed owner surfaces as abandoned).
+    /// </summary>
+    private bool TryAcquireInstanceMutex()
+    {
+        var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? "anon";
+        _instanceMutex = new Mutex(initiallyOwned: false, @"Local\GroupTasker-" + sid);
+        try
+        {
+            _ownsInstanceMutex = _instanceMutex.WaitOne(0);
+            return _ownsInstanceMutex;
+        }
+        catch (AbandonedMutexException)
+        {
+            // Previous owner died holding it; acquiring succeeded.
+            _ownsInstanceMutex = true;
+            return true;
+        }
+    }
+
     private void HandleTrayMode(IClassicDesktopStyleApplicationLifetime desktop, IServiceProvider provider)
     {
+        if (!TryAcquireInstanceMutex())
+        {
+            // An instance is already running (e.g. duplicate auto-start).
+            provider.GetRequiredService<ILogger>()
+                .Warning("Another GroupTasker instance owns the tray; exiting duplicate --tray launch");
+            Environment.Exit(0);
+            return;
+        }
+
         // --tray mode: no configurator window. The app lives in the tray.
         // The tray icon (set up by SetupTrayIcon) provides the entry point.
         // A hidden dummy window keeps the app alive without a visible main window.
@@ -239,6 +287,42 @@ public partial class App : Avalonia.Application
         _trayService.MenuAction += OnTrayMenuAction;
         _trayService.Show("GroupTasker");
         RefreshTrayMenu();
+    }
+
+    /// <summary>
+    /// Reconcile tray visibility + menu with current settings/groups.
+    /// Invoked after group mutations and Settings saves so changes apply
+    /// immediately instead of at restart (menu was previously built once).
+    /// </summary>
+    private void RefreshRuntimeTrayState()
+    {
+        if (_trayService is null)
+        {
+            // Service was never created (started with tray disabled):
+            // SetupTrayIcon re-reads settings and no-ops if still disabled.
+            SetupTrayIcon();
+            return;
+        }
+
+        try
+        {
+            var settings = _provider?.GetRequiredService<LauncherSettingsService>().Load();
+            var showInTray = settings?.ShowInTray ?? true;
+            if (showInTray)
+            {
+                _trayService.Show("GroupTasker");
+                RefreshTrayMenu();
+            }
+            else
+            {
+                _trayService.Hide();
+            }
+        }
+        catch (Exception ex)
+        {
+            try { _provider?.GetRequiredService<ILogger>().Error(ex, "Failed to refresh runtime tray state"); }
+            catch { /* swallow */ }
+        }
     }
 
     private async void RefreshTrayMenu()
@@ -394,10 +478,35 @@ public partial class App : Avalonia.Application
         IServiceProvider provider)
     {
         var logger = provider.GetRequiredService<ILogger>();
-        if (SingleInstanceService.TryActivate(groupName, logger))
+
+        // Retry briefly: the warm instance may still be starting (pipe not
+        // created yet), which previously made this process a second server.
+        var delivered = false;
+        for (var attempt = 0; attempt < 6 && !delivered; attempt++)
+        {
+            delivered = SingleInstanceService.TryActivate(groupName, logger, connectTimeoutMs: 300);
+            if (!delivered) Thread.Sleep(120);
+        }
+
+        if (delivered)
         {
             // A warmer instance (typically the auto-started tray process) already
             // owns the pipe and will show the flyout — no need to cold-start this one.
+            Environment.Exit(0);
+            return;
+        }
+
+        if (!TryAcquireInstanceMutex())
+        {
+            // Another instance owns the mutex but delivery still failed
+            // (owner starting up or wedged). One last full-timeout try,
+            // then exit rather than becoming a duplicate server.
+            if (SingleInstanceService.TryActivate(groupName, logger))
+            {
+                Environment.Exit(0);
+                return;
+            }
+            logger.Error("Another GroupTasker instance is running but did not accept the group request; exiting duplicate launcher");
             Environment.Exit(0);
             return;
         }
@@ -419,7 +528,25 @@ public partial class App : Avalonia.Application
     /// the active window under the correct pinned icon, and remembers its own
     /// position across launches.
     /// </summary>
+    /// <summary>
+    /// Safety wrapper: flyout requests are fire-and-forget from tray,
+    /// hotkey, and pipe handlers, so failures must be logged here rather
+    /// than swallowed as unobserved task exceptions (silent dead clicks).
+    /// </summary>
     private async Task ShowFlyout(string groupName, IServiceProvider provider)
+    {
+        try
+        {
+            await ShowFlyoutCore(groupName, provider);
+        }
+        catch (Exception ex)
+        {
+            try { provider.GetRequiredService<ILogger>().Error(ex, "Failed to show flyout for '{GroupRequest}'", groupName); }
+            catch { /* logger unavailable */ }
+        }
+    }
+
+    private async Task ShowFlyoutCore(string groupName, IServiceProvider provider)
     {
         if (!Dispatcher.UIThread.CheckAccess())
         {

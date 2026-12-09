@@ -85,7 +85,8 @@ public static class ShellLinkInterop
         }
     }
 
-    private const int MAX_PATH = 260;
+    // 1024, not MAX_PATH(260): long targets/icon locations must not truncate.
+    private const int MAX_PATH = 1024;
 
     /// <summary>
     /// Set the AppUserModelId of a single window. The taskbar groups a window

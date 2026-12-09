@@ -83,7 +83,10 @@ public sealed class IconExtractor
 
             if (!string.IsNullOrEmpty(target))
             {
-                var resolvedTarget = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target));
+                var expandedTarget = Environment.ExpandEnvironmentVariables(target);
+                var resolvedTarget = Path.IsPathRooted(expandedTarget)
+                    ? Path.GetFullPath(expandedTarget)
+                    : Path.GetFullPath(expandedTarget, Path.GetDirectoryName(filePath) ?? AppContext.BaseDirectory);
                 if (File.Exists(resolvedTarget))
                 {
                     using var icon = Icon.ExtractAssociatedIcon(resolvedTarget);
@@ -281,7 +284,11 @@ public sealed class IconExtractor
             if (!Directory.Exists(winApps)) return "";
 
             var dir = new DirectoryInfo(winApps);
+            // Highest parsed version wins: FirstOrDefault over coexisting
+            // versions (mid-update) picked an arbitrary one, possibly the
+            // soon-to-be-deleted old folder.
             var match = dir.GetDirectories($"{key}_*", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(d => ParsePackageVersion(d.Name, key))
                 .FirstOrDefault();
 
             return match?.FullName ?? "";
@@ -290,6 +297,14 @@ public sealed class IconExtractor
         {
             return "";
         }
+    }
+
+    /// <summary>Parse "{key}_{Version}_..." folder names; unparseable sorts lowest.</summary>
+    private static Version ParsePackageVersion(string folderName, string key)
+    {
+        var rest = folderName.Length > key.Length ? folderName[(key.Length + 1)..] : folderName;
+        var token = rest.Split('_')[0];
+        return Version.TryParse(token, out var v) ? v : new Version(0, 0);
     }
 
     private static FileInfo[]? FindLogoFiles(DirectoryInfo dir, string pattern)
@@ -309,25 +324,26 @@ public sealed class IconExtractor
     /// <summary>Resolve a store app .lnk to its AppUserModelId-style path via late-bound Shell.Application.</summary>
     private static string ResolveStoreLinkTarget(string lnkPath)
     {
+        object? shellApp = null, folder = null, items = null, item = null, link = null, targetObj = null;
         try
         {
             var shellType = Type.GetTypeFromProgID("Shell.Application");
             if (shellType is null) return lnkPath;
 
-            var shellApp = Activator.CreateInstance(shellType);
+            shellApp = Activator.CreateInstance(shellType);
             if (shellApp is null) return lnkPath;
 
             var fullPath = Path.GetFullPath(lnkPath);
-            var folder = Invoke(shellApp, "NameSpace", Path.GetDirectoryName(fullPath)!);
+            folder = Invoke(shellApp, "NameSpace", Path.GetDirectoryName(fullPath)!);
             if (folder is null) return lnkPath;
 
-            var items = Invoke(folder, "Items");
-            var item = items is null ? null : Invoke(items, "Item", Path.GetFileName(fullPath));
-            var link = item is null ? null : item.GetType().InvokeMember("GetLink",
+            items = Invoke(folder, "Items");
+            item = items is null ? null : Invoke(items, "Item", Path.GetFileName(fullPath));
+            link = item is null ? null : item.GetType().InvokeMember("GetLink",
                 BindingFlags.GetProperty, null, item, null);
             if (link is null) return lnkPath;
 
-            var targetObj = link.GetType().InvokeMember("Target",
+            targetObj = link.GetType().InvokeMember("Target",
                 BindingFlags.GetProperty, null, link, null);
             if (targetObj is null) return lnkPath;
 
@@ -338,6 +354,15 @@ public sealed class IconExtractor
         catch
         {
             return lnkPath;
+        }
+        finally
+        {
+            Shell.ComRelease.Release(targetObj);
+            Shell.ComRelease.Release(link);
+            Shell.ComRelease.Release(item);
+            Shell.ComRelease.Release(items);
+            Shell.ComRelease.Release(folder);
+            Shell.ComRelease.Release(shellApp);
         }
     }
 

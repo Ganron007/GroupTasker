@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using GroupTasker.Domain.Entities;
 using GroupTasker.Domain.Interfaces;
+using GroupTasker.Domain.Logging;
 
 namespace GroupTasker.Infrastructure.Shell;
 
@@ -16,9 +17,9 @@ namespace GroupTasker.Infrastructure.Shell;
 /// </summary>
 public sealed class TaskbarEnumerator : ITaskbarEnumerator
 {
-    private readonly IAppActivator _activator;
     private readonly IStoreAppEnumerator _storeApps;
     private readonly IGameLibraryEnumerator _gameLibraries;
+    private readonly ILogger _logger;
 
     // Matches a WindowsApps package folder: {Name}_{Version}_{Arch}__{FamilyName}
     private static readonly Regex WindowsAppsPackagePattern = new(
@@ -26,31 +27,32 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public TaskbarEnumerator(
-        IAppActivator activator,
         IStoreAppEnumerator storeApps,
-        IGameLibraryEnumerator gameLibraries)
+        IGameLibraryEnumerator gameLibraries,
+        ILogger? logger = null)
     {
-        _activator = activator;
         _storeApps = storeApps;
         _gameLibraries = gameLibraries;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     public IReadOnlyList<DiscoveredApp> Enumerate()
     {
         // Order matters: store apps are the most authoritative source because
         // they carry AUMIs. They go in first so dedup picks them over plain
-        // running-process entries.
+        // running-process entries. Each source is isolated: one failing
+        // source (e.g. a COM error in AppsFolder) must not wipe out the rest.
         var results = new List<DiscoveredApp>();
-        results.AddRange(_storeApps.Enumerate());
-        results.AddRange(EnumeratePinnedTaskbarItems());
-        results.AddRange(_gameLibraries.Enumerate());
-        results.AddRange(EnumerateRunningWindows());
-        results.AddRange(EnumerateAllRunningProcesses());
+        AddSource(results, "store apps", () => _storeApps.Enumerate());
+        AddSource(results, "pinned taskbar items", EnumeratePinnedTaskbarItems);
+        AddSource(results, "game libraries", () => _gameLibraries.Enumerate());
+        AddSource(results, "running windows", EnumerateRunningWindows);
+        AddSource(results, "running processes", EnumerateAllRunningProcesses);
 
         // De-dup. Preference: real MSIX AUMI first (most launchable), then
         // shortcut-backed entries (they carry the correct launcher arguments),
         // then store mirrors, pins, and the most complete remaining entry.
-        return results
+        var deduped = results
             .GroupBy(a => DedupKey(a))
             .Select(g => g
                 .OrderByDescending(a => a.Aumi is not null && a.Aumi.Contains('!'))
@@ -60,9 +62,38 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
                 .ThenByDescending(a => a.Source == DiscoveredAppSource.GameLibrary)
                 .ThenByDescending(a => !string.IsNullOrEmpty(a.ExecutablePath))
                 .First())
+            .ToList();
+
+        return deduped
+            .Where(a => !IsRedundantDerivedAumi(a, deduped))
             .OrderBy(a => SourceRank(a.Source))
             .ThenBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    private void AddSource(List<DiscoveredApp> results, string sourceName, Func<IEnumerable<DiscoveredApp>> enumerate)
+    {
+        try { results.AddRange(enumerate()); }
+        catch (Exception ex) { _logger.Error(ex, "Discovery source '{Source}' failed", sourceName); }
+    }
+
+    /// <summary>
+    /// Running-process entries carry a *derived* AUMI ({family}!App) guessed
+    /// from the WindowsApps path. When a real store AUMI for the same family
+    /// (different AppId) is also present, the derived entry is a duplicate
+    /// of that app — drop it. Real store entries are never dropped here.
+    /// </summary>
+    private static bool IsRedundantDerivedAumi(DiscoveredApp candidate, List<DiscoveredApp> all)
+    {
+        if (candidate.Source != DiscoveredAppSource.RunningWindow) return false;
+        if (string.IsNullOrEmpty(candidate.Aumi) || !candidate.Aumi.EndsWith("!App", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var family = candidate.Aumi.Split('!')[0];
+        return all.Any(a => !ReferenceEquals(a, candidate)
+            && !string.IsNullOrEmpty(a.Aumi)
+            && a.Aumi.StartsWith(family + "!", StringComparison.OrdinalIgnoreCase)
+            && !a.Aumi.Equals(candidate.Aumi, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -79,12 +110,10 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
 
     /// <summary>
     /// Normalise the dedup key. We lower-case paths so
-    /// "C:\foo\Bar.exe" and "c:\foo\bar.exe" don't show up twice. For AUMIs we
-    /// strip the application-id suffix (after the "!") because the WindowsApps
-    /// folder name only encodes the package family, not the app id. So a
-    /// running-process entry with AUMI <c>Claude_xyz!App</c> and a store-app
-    /// entry with AUMI <c>Claude_xyz!Claude</c> both collapse to the same
-    /// package family.
+    /// "C:\foo\Bar.exe" and "c:\foo\bar.exe" don't show up twice. AUMIs key
+    /// exactly (family-only keys collapsed distinct apps of multi-app MSIX
+    /// packages); derived "{family}!App" running entries are merged against
+    /// real AUMIs afterwards by <see cref="IsRedundantDerivedAumi"/>.
     /// <para>
     /// Pinned taskbar items key on their .lnk path: every pinned Steam/Epic
     /// game shares the same launcher exe (steam.exe / EpicGamesLauncher.exe)
@@ -126,14 +155,17 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
         }
         if (!string.IsNullOrEmpty(a.Aumi))
         {
-            // Use just the family part of the AUMI (before the "!")
-            var family = a.Aumi.Split('!')[0].ToLowerInvariant();
+            var family = a.Aumi.Split('!')[0];
             // "Microsoft.AutoGenerated.{GUID}" entries are AppsFolder mirrors of
             // plain Start Menu shortcuts — merge them by name with the
             // GameLibrary entry for the same shortcut.
             if (family.StartsWith("microsoft.autogenerated.", StringComparison.OrdinalIgnoreCase))
                 return $"name:{NormalizeDedupName(a.DisplayName)}";
-            return $"family:{family}";
+            // Exact AUMI: collapsing by family merged distinct apps from
+            // multi-app packages (Word/Excel/PowerPoint) into one arbitrary
+            // entry. Derived "{family}!App" running entries are deduped
+            // against real AUMIs separately (IsRedundantDerivedAumi).
+            return $"aumi:{a.Aumi.ToLowerInvariant()}";
         }
         if (!string.IsNullOrEmpty(a.ExecutablePath)) return $"exe:{a.ExecutablePath.ToLowerInvariant()}";
         if (!string.IsNullOrEmpty(a.ProcessName)) return $"proc:{a.ProcessName.ToLowerInvariant()}";
@@ -164,9 +196,10 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
             DiscoveredApp? app = null;
             try
             {
-                var aumi = _activator.TryGetAumiFromLink(lnk);
+                // One Shell.Application traversal reads both the AUMI and
+                // the target (previously two traversals per pinned item).
+                var (aumi, exe) = TryReadPinnedLink(lnk);
                 var name = Path.GetFileNameWithoutExtension(lnk);
-                var exe = TryReadShortcutTarget(lnk);
 
                 // Skip stale pinned items whose target no longer exists on disk.
                 // These are leftover .lnk files from apps the user has since
@@ -331,59 +364,83 @@ public sealed class TaskbarEnumerator : ITaskbarEnumerator
             || name.Equals("WmiPrvSe", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? TryReadShortcutTarget(string lnkPath)
+    /// <summary>
+    /// Read a pinned .lnk's AUMI and target exe in a single
+    /// <c>Shell.Application</c> traversal, releasing every COM object.
+    /// (Replaces separate TryGetAumiFromLink + TryReadShortcutTarget passes
+    /// that each created a Shell.Application and leaked its object graph.)
+    /// </summary>
+    private static (string? Aumi, string? ExePath) TryReadPinnedLink(string lnkPath)
     {
+        object? shellApp = null, folder = null, items = null, item = null, link = null;
         try
         {
             var shellType = Type.GetTypeFromProgID("Shell.Application");
-            if (shellType is null) return null;
-            var shellApp = Activator.CreateInstance(shellType);
-            if (shellApp is null) return null;
+            if (shellType is null) return (null, null);
+            shellApp = Activator.CreateInstance(shellType);
+            if (shellApp is null) return (null, null);
 
-            var folder = shellType.InvokeMember(
+            folder = shellType.InvokeMember(
                 "NameSpace",
                 BindingFlags.InvokeMethod,
                 null,
                 shellApp,
                 new object[] { Path.GetDirectoryName(lnkPath) ?? "" });
-            if (folder is null) return null;
+            if (folder is null) return (null, null);
 
-            var items = folder.GetType().InvokeMember(
+            items = folder.GetType().InvokeMember(
                 "Items",
                 BindingFlags.InvokeMethod,
                 null,
                 folder,
                 null);
-            if (items is null) return null;
+            if (items is null) return (null, null);
 
-            var item = items.GetType().InvokeMember(
+            item = items.GetType().InvokeMember(
                 "Item",
                 BindingFlags.InvokeMethod,
                 null,
                 items,
                 new object[] { Path.GetFileName(lnkPath) });
-            if (item is null) return null;
+            if (item is null) return (null, null);
 
-            var link = item.GetType().InvokeMember(
+            var aumi = item.GetType().InvokeMember(
+                "ExtendedProperty",
+                BindingFlags.InvokeMethod,
+                null,
+                item,
+                new object[] { "System.AppUserModel.ID" }) as string;
+
+            link = item.GetType().InvokeMember(
                 "GetLink",
                 BindingFlags.GetProperty,
                 null,
                 item,
                 null);
-            if (link is null) return null;
+            if (link is null) return (string.IsNullOrWhiteSpace(aumi) ? null : aumi, null);
 
-            var target = link.GetType().InvokeMember(
+            var exe = link.GetType().InvokeMember(
                 "Path",
                 BindingFlags.GetProperty,
                 null,
                 link,
                 null) as string;
 
-            return string.IsNullOrEmpty(target) ? null : target;
+            return (
+                string.IsNullOrWhiteSpace(aumi) ? null : aumi,
+                string.IsNullOrEmpty(exe) ? null : exe);
         }
         catch
         {
-            return null;
+            return (null, null);
+        }
+        finally
+        {
+            ComRelease.Release(link);
+            ComRelease.Release(item);
+            ComRelease.Release(items);
+            ComRelease.Release(folder);
+            ComRelease.Release(shellApp);
         }
     }
 

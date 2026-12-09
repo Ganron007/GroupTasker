@@ -36,7 +36,9 @@ public static class IconFactory
             .ThenBy(i => i.Height)
             .ToArray();
 
-        using var writer = new BinaryWriter(stream);
+        // leaveOpen: the caller owns the stream (several callers read
+        // ms.ToArray() after this returns; disposing broke that contract).
+        using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
 
         // ICO header
         writer.Write(HeaderReserved);

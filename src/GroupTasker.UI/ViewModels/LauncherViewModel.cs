@@ -105,7 +105,12 @@ public partial class LauncherViewModel : ViewModelBase
                 try
                 {
                     var bmp = await Task.Run(() => new Avalonia.Media.Imaging.Bitmap(group.IconPath));
-                    await Dispatcher.UIThread.InvokeAsync(() => GroupIcon = bmp);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        var old = GroupIcon;
+                        GroupIcon = bmp;
+                        old?.Dispose();
+                    });
                 }
                 catch (Exception ex)
                 {
@@ -381,7 +386,12 @@ public partial class LauncherShortcutViewModel : ViewModelBase
         try
         {
             var bmp = await Task.Run(() => new Avalonia.Media.Imaging.Bitmap(iconPath));
-            await Dispatcher.UIThread.InvokeAsync(() => Icon = bmp);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                var old = Icon;
+                Icon = bmp;
+                old?.Dispose();
+            });
         }
         catch
         {

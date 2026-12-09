@@ -158,6 +158,7 @@ public partial class GroupConfiguratorViewModel : ViewModelBase
             var files = await topLevel.StorageProvider.OpenFilePickerAsync(options);
             if (files is null || files.Count == 0) return;
 
+            var skipped = 0;
             foreach (var file in files)
             {
                 try
@@ -167,9 +168,13 @@ public partial class GroupConfiguratorViewModel : ViewModelBase
                 }
                 catch (Exception ex)
                 {
+                    skipped++;
                     Debug.WriteLine($"Skipping unresolvable file {file.Path}: {ex.Message}");
                 }
             }
+
+            if (skipped > 0)
+                ErrorMessage = $"Skipped {skipped} file(s) that could not be added.";
         }
         catch (Exception ex)
         {
@@ -191,7 +196,9 @@ public partial class GroupConfiguratorViewModel : ViewModelBase
 
         try
         {
-            var apps = _taskbarEnumerator.Enumerate();
+            // Enumeration does hundreds of COM calls + recursive library
+            // scans: never run it on the UI thread (window froze).
+            var apps = await Task.Run(() => _taskbarEnumerator.Enumerate());
             if (apps.Count == 0)
             {
                 ErrorMessage = "No running apps, pinned taskbar items, or installed games found.";

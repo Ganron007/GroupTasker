@@ -96,7 +96,7 @@ src/
 ├── GroupTasker.UI/            — Avalonia desktop UI (views + view-models)
 └── GroupTasker.Launcher/      — .NET Framework 4.8 launcher shim (ensures .NET 9 runtime is present)
 tests/
-└── GroupTasker.UnitTests/     — xUnit unit tests (129 tests)
+└── GroupTasker.UnitTests/     — xUnit unit tests (139 tests)
 ```
 
 ## Build notes

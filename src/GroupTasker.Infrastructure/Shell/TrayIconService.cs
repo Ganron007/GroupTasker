@@ -52,54 +52,73 @@ public sealed class TrayIconService : ITrayIconService, IDisposable
     public event Action? IconDoubleClicked;
     public event Action<string>? MenuAction;
 
-    public void Show(string tooltipText)
+    // BeginInvoke can lose the race with Dispose (host disposed between
+    // the IsDisposed check and the post); guard every public entry point.
+    private bool TryPost(Action<TrayHostForm> action)
     {
         var host = _host as TrayHostForm;
-        if (_disposed || host is null || host.IsDisposed) return;
-        var safe = tooltipText ?? "GroupTasker";
-        var text = safe.Length > 63 ? safe[..63] : safe;
-        host.BeginInvoke(() => host.SetTrayIcon(text));
+        if (_disposed || host is null || host.IsDisposed) return false;
+        try
+        {
+            host.BeginInvoke(() => action(host));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Failed to post to tray thread");
+            return false;
+        }
     }
 
-    public void Hide()
+    public void Show(string tooltipText)
     {
-        var host = _host as TrayHostForm;
-        if (host is null || host.IsDisposed) return;
-        host.BeginInvoke(() => host.HideTrayIcon());
+        var safe = tooltipText ?? "GroupTasker";
+        var text = safe.Length > 63 ? safe[..63] : safe;
+        TryPost(host => host.SetTrayIcon(text));
     }
+
+    public void Hide() => TryPost(host => host.HideTrayIcon());
 
     public void SetTooltip(string tooltipText) => Show(tooltipText);
 
     public void SetMenu(IReadOnlyList<TrayMenuItem> items)
     {
-        var host = _host as TrayHostForm;
-        if (host is null || host.IsDisposed) return;
         var snapshot = items.ToList();
-        host.BeginInvoke(() => host.SetTrayMenu(snapshot));
+        TryPost(host => host.SetTrayMenu(snapshot));
     }
 
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+
+        // Post shutdown BEFORE setting _disposed (TryPost-style guard
+        // would otherwise reject our own shutdown post).
         var host = _host as TrayHostForm;
-        if (host is null || host.IsDisposed) return;
-        try
+        if (host is not null && !host.IsDisposed)
         {
-            host.BeginInvoke(() =>
+            try
             {
-                host.ShutdownTrayIcon();
-                Application.ExitThread();
-            });
+                host.BeginInvoke(() =>
+                {
+                    host.ShutdownTrayIcon();
+                    Application.ExitThread();
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "Error initiating tray thread shutdown");
+            }
         }
-        catch (Exception ex)
-        {
-            _logger.Warning(ex, "Error initiating tray thread shutdown");
-        }
+
+        _disposed = true;
+        if (Thread.CurrentThread != _thread)
+            _thread.Join(TimeSpan.FromSeconds(2));
+        _ready.Dispose();
     }
 
     private void MessageLoop()
     {
+        TrayHostForm? host = null;
         try
         {
             _logger.Information("Tray icon STA thread starting (id={ThreadId})", Thread.CurrentThread.ManagedThreadId);
@@ -111,7 +130,7 @@ public sealed class TrayIconService : ITrayIconService, IDisposable
             // creates the form's handle on this same thread, so cross-thread
             // BeginInvoke posts to this thread's message queue (which IS being
             // pumped by Application.Run).
-            var host = new TrayHostForm();
+            host = new TrayHostForm();
             host.Initialize(
                 () => IconClicked?.Invoke(),
                 () => IconDoubleClicked?.Invoke(),
@@ -129,11 +148,16 @@ public sealed class TrayIconService : ITrayIconService, IDisposable
             // dispatched correctly.
             Application.Run(host);
 
+            try { host.Dispose(); } catch { /* best effort */ }
             _logger.Information("Tray icon STA thread exiting");
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Tray icon STA thread crashed");
+            // Release the constructor immediately: without this it blocks
+            // for the full 5s timeout on the (usually UI) startup thread.
+            _ready.Set();
+            try { host?.Dispose(); } catch { /* best effort */ }
         }
     }
 }

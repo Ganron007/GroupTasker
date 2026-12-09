@@ -63,7 +63,8 @@
                                     Classes="ShortcutIcon"
                                     PointerPressed="OnShortcutPressed"
                                     PointerMoved="OnShortcutMoved"
-                                PointerReleased="OnShortcutReleased">
+                                    PointerReleased="OnShortcutReleased"
+                                    PointerCaptureLost="OnShortcutCaptureLost">
                                 <Border.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Header="Open file location"

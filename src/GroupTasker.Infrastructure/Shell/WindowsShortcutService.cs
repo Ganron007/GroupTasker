@@ -214,7 +214,12 @@ public sealed class WindowsShortcutService : IShortcutService
                 return shortcut;
             }
 
-            var resolvedPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target));
+            // Relative targets resolve against the .lnk's folder, not the
+            // (launch-dependent) process working directory.
+            var expandedTarget = Environment.ExpandEnvironmentVariables(target);
+            var resolvedPath = Path.IsPathRooted(expandedTarget)
+                ? Path.GetFullPath(expandedTarget)
+                : Path.GetFullPath(expandedTarget, Path.GetDirectoryName(lnkPath) ?? AppContext.BaseDirectory);
             shortcut.TargetPath = resolvedPath;
 
             if (resolvedPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
@@ -373,30 +378,31 @@ public sealed class WindowsShortcutService : IShortcutService
     /// </summary>
     public bool PinToTaskbar(DomainGroup group, string launcherPath)
     {
+        object? shellApp = null, folder = null, items = null, item = null, verbs = null;
         try
         {
             var shellType = Type.GetTypeFromProgID("Shell.Application");
             if (shellType is null) return false;
 
-            var shellApp = Activator.CreateInstance(shellType);
+            shellApp = Activator.CreateInstance(shellType);
             if (shellApp is null) return false;
 
             // Late-binding via Type.InvokeMember keeps us off the DLR (more AOT-friendly than dynamic).
-            var folder = shellType.InvokeMember("NameSpace",
+            folder = shellType.InvokeMember("NameSpace",
                 System.Reflection.BindingFlags.InvokeMethod, null, shellApp,
                 new object[] { Path.GetDirectoryName(launcherPath)! });
             if (folder is null) return false;
 
-            var items = folder.GetType().InvokeMember("Items",
+            items = folder.GetType().InvokeMember("Items",
                 System.Reflection.BindingFlags.InvokeMethod, null, folder, null);
             if (items is null) return false;
 
-            var item = items.GetType().InvokeMember("Item",
+            item = items.GetType().InvokeMember("Item",
                 System.Reflection.BindingFlags.InvokeMethod, null, items,
                 new object[] { Path.GetFileName(launcherPath) });
             if (item is null) return false;
 
-            var verbs = item.GetType().InvokeMember("Verbs",
+            verbs = item.GetType().InvokeMember("Verbs",
                 System.Reflection.BindingFlags.InvokeMethod, null, item, null);
             if (verbs is null) return false;
 
@@ -405,19 +411,27 @@ public sealed class WindowsShortcutService : IShortcutService
 
             for (int i = 0; i < count; i++)
             {
-                var verb = verbs.GetType().InvokeMember("Item",
-                    System.Reflection.BindingFlags.InvokeMethod, null, verbs, new object[] { i });
-                if (verb is null) continue;
-
-                var name = (string?)verb.GetType().InvokeMember("Name",
-                    System.Reflection.BindingFlags.GetProperty, null, verb, null);
-                if (name is null) continue;
-
-                if (name.Replace("&", "").Contains("pin to taskbar", StringComparison.OrdinalIgnoreCase))
+                object? verb = null;
+                try
                 {
-                    verb.GetType().InvokeMember("DoIt",
-                        System.Reflection.BindingFlags.InvokeMethod, null, verb, null);
-                    return true;
+                    verb = verbs.GetType().InvokeMember("Item",
+                        System.Reflection.BindingFlags.InvokeMethod, null, verbs, new object[] { i });
+                    if (verb is null) continue;
+
+                    var name = (string?)verb.GetType().InvokeMember("Name",
+                        System.Reflection.BindingFlags.GetProperty, null, verb, null);
+                    if (name is null) continue;
+
+                    if (name.Replace("&", "").Contains("pin to taskbar", StringComparison.OrdinalIgnoreCase))
+                    {
+                        verb.GetType().InvokeMember("DoIt",
+                            System.Reflection.BindingFlags.InvokeMethod, null, verb, null);
+                        return true;
+                    }
+                }
+                finally
+                {
+                    ComRelease.Release(verb);
                 }
             }
         }
@@ -428,9 +442,14 @@ public sealed class WindowsShortcutService : IShortcutService
         }
         finally
         {
-            // Release any remaining COM RCWs we touched.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
+            // Release the whole automation graph in reverse order. (The old
+            // GC.Collect + WaitForPendingFinalizers here paused the process
+            // on every pin attempt and still left RCWs to finalize later.)
+            ComRelease.Release(verbs);
+            ComRelease.Release(item);
+            ComRelease.Release(items);
+            ComRelease.Release(folder);
+            ComRelease.Release(shellApp);
         }
 
         return false;

@@ -72,6 +72,28 @@ public sealed class JsonGroupRepository : IGroupRepository
         await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // Optimistic concurrency (cross-process backstop): refuse to
+            // overwrite a file newer than the copy being saved — that
+            // means another process saved first and this write is stale.
+            // Mutating operations bump ModifiedAt, so a legitimate save of
+            // a loaded-then-edited group is always newer than stored.
+            if (File.Exists(finalPath))
+            {
+                try
+                {
+                    var existingJson = await File.ReadAllTextAsync(finalPath, ct).ConfigureAwait(false);
+                    var existing = JsonSerializer.Deserialize<Group>(existingJson, JsonOptions);
+                    if (existing is not null && existing.ModifiedAt > group.ModifiedAt)
+                    {
+                        throw new InvalidOperationException(
+                            $"Group {group.Id} was changed by another process (stored ModifiedAt {existing.ModifiedAt:o} is newer than {group.ModifiedAt:o}). Reload and retry.");
+                    }
+                }
+                catch (InvalidOperationException) { throw; }
+                catch (OperationCanceledException) { throw; }
+                catch { /* unreadable/corrupt stored file: overwrite below */ }
+            }
+
             // CreateDirectory inside the lock: a concurrent DeleteAsync used
             // to be able to remove the directory between creation and lock.
             Directory.CreateDirectory(dir);
@@ -127,16 +149,27 @@ public sealed class JsonGroupRepository : IGroupRepository
     private async Task<Group?> ReadGroupAsync(string file, CancellationToken ct)
     {
         if (!File.Exists(file)) return null;
-        try
+
+        // Retry sharing violations: a concurrent save in another process
+        // can briefly hold the file; returning null here would silently
+        // make the group vanish from every list.
+        for (var attempt = 0; ; attempt++)
         {
-            var json = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
-            return JsonSerializer.Deserialize<Group>(json, JsonOptions);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Failed to read group from {FilePath}", file);
-            return null;
+            try
+            {
+                var json = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
+                return JsonSerializer.Deserialize<Group>(json, JsonOptions);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 2)
+            {
+                await Task.Delay(30 * (attempt + 1), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Failed to read group from {FilePath}", file);
+                return null;
+            }
         }
     }
 

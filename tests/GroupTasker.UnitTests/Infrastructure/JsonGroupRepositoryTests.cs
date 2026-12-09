@@ -132,6 +132,33 @@ public class JsonGroupRepositoryTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveAsync_StaleCopy_ThrowsOptimisticConcurrency()
+    {
+        var group = new Group { Name = "Original", ModifiedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+        await _repo.SaveAsync(group);
+
+        // Another process saved newer state; this stale copy must not win.
+        var stale = new Group { Id = group.Id, Name = "StaleOverwrite", ModifiedAt = new DateTime(2025, 12, 31, 0, 0, 0, DateTimeKind.Utc) };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _repo.SaveAsync(stale));
+
+        var loaded = await _repo.GetByIdAsync(group.Id);
+        Assert.Equal("Original", loaded!.Name);
+    }
+
+    [Fact]
+    public async Task SaveAsync_NewerCopy_Overwrites()
+    {
+        var group = new Group { Name = "V1", ModifiedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+        await _repo.SaveAsync(group);
+
+        var newer = new Group { Id = group.Id, Name = "V2", ModifiedAt = new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc) };
+        await _repo.SaveAsync(newer);
+
+        var loaded = await _repo.GetByIdAsync(group.Id);
+        Assert.Equal("V2", loaded!.Name);
+    }
+
+    [Fact]
     public async Task GetAllAsync_SkipsCorruptGroups()
     {
         var good = new Group { Name = "Good" };

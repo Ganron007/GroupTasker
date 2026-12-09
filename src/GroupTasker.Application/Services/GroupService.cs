@@ -20,6 +20,12 @@ public sealed class GroupService
     private readonly IShellGateway _shell;
     private readonly ILogger _logger;
 
+    // Serializes load-mutate-save sequences per group within this process.
+    // (The repository lock only covers the file write; a cross-process
+    // stale overwrite is additionally caught by its ModifiedAt guard.)
+    private readonly Dictionary<Guid, SemaphoreSlim> _groupLocks = new();
+    private readonly object _groupLocksGate = new();
+
     public GroupService(
         IGroupRepository repository,
         IIconCacheService iconCache,
@@ -28,12 +34,31 @@ public sealed class GroupService
         IShellGateway shell,
         ILogger? logger = null)
     {
+        ArgumentNullException.ThrowIfNull(repository);
+        ArgumentNullException.ThrowIfNull(iconCache);
+        ArgumentNullException.ThrowIfNull(shortcutService);
+        ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(shell);
+
         _repository = repository;
         _iconCache = iconCache;
         _shortcutService = shortcutService;
         _paths = paths;
         _shell = shell;
         _logger = logger ?? NullLogger.Instance;
+    }
+
+    private SemaphoreSlim GetGroupLock(Guid groupId)
+    {
+        lock (_groupLocksGate)
+        {
+            if (!_groupLocks.TryGetValue(groupId, out var sem))
+            {
+                sem = new SemaphoreSlim(1, 1);
+                _groupLocks[groupId] = sem;
+            }
+            return sem;
+        }
     }
 
     public Task<IReadOnlyList<Group>> GetAllGroupsAsync(CancellationToken ct = default)
@@ -73,6 +98,17 @@ public sealed class GroupService
 
     public async Task DeleteGroupAsync(Guid id, CancellationToken ct = default)
     {
+        var sem = GetGroupLock(id);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await DeleteGroupLockedAsync(id, ct);
+        }
+        finally { sem.Release(); }
+    }
+
+    private async Task DeleteGroupLockedAsync(Guid id, CancellationToken ct)
+    {
         var group = await _repository.GetByIdAsync(id, ct)
             ?? throw new InvalidOperationException($"Group {id} not found.");
 
@@ -101,6 +137,14 @@ public sealed class GroupService
 
     public async Task AddShortcutAsync(Guid groupId, string sourcePath, CancellationToken ct = default)
     {
+        var sem = GetGroupLock(groupId);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try { await AddShortcutLockedAsync(groupId, sourcePath, ct); }
+        finally { sem.Release(); }
+    }
+
+    private async Task AddShortcutLockedAsync(Guid groupId, string sourcePath, CancellationToken ct)
+    {
         var group = await _repository.GetByIdAsync(groupId, ct)
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
@@ -120,6 +164,14 @@ public sealed class GroupService
 
     public async Task RemoveShortcutAsync(Guid groupId, Guid shortcutId, CancellationToken ct = default)
     {
+        var sem = GetGroupLock(groupId);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try { await RemoveShortcutLockedAsync(groupId, shortcutId, ct); }
+        finally { sem.Release(); }
+    }
+
+    private async Task RemoveShortcutLockedAsync(Guid groupId, Guid shortcutId, CancellationToken ct)
+    {
         var group = await _repository.GetByIdAsync(groupId, ct)
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
@@ -132,23 +184,38 @@ public sealed class GroupService
 
     public async Task ReorderShortcutAsync(Guid groupId, Guid shortcutId, int newIndex, CancellationToken ct = default)
     {
-        var group = await _repository.GetByIdAsync(groupId, ct)
-            ?? throw new InvalidOperationException($"Group {groupId} not found.");
+        var sem = GetGroupLock(groupId);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var group = await _repository.GetByIdAsync(groupId, ct)
+                ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
-        group.ReorderShortcut(shortcutId, newIndex);
-        await BuildIconsIfDirtyAsync(group, ct);
-        await _repository.SaveAsync(group, ct);
+            // No-op moves (same index / unknown shortcut) must not save.
+            if (!group.ReorderShortcut(shortcutId, newIndex))
+                return;
+
+            await BuildIconsIfDirtyAsync(group, ct);
+            await _repository.SaveAsync(group, ct);
+        }
+        finally { sem.Release(); }
     }
 
     public async Task RebuildIconCacheAsync(Guid groupId, CancellationToken ct = default)
     {
-        var group = await _repository.GetByIdAsync(groupId, ct)
-            ?? throw new InvalidOperationException($"Group {groupId} not found.");
+        var sem = GetGroupLock(groupId);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var group = await _repository.GetByIdAsync(groupId, ct)
+                ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
-        var groupPath = _paths.GetGroupPath(group.Id);
-        await _iconCache.RebuildCacheAsync(group, groupPath, ct);
-        group.MarkIconCacheClean();
-        await _repository.SaveAsync(group, ct);
+            var groupPath = _paths.GetGroupPath(group.Id);
+            await _iconCache.RebuildCacheAsync(group, groupPath, ct);
+            group.MarkIconCacheClean();
+            await _repository.SaveAsync(group, ct);
+        }
+        finally { sem.Release(); }
     }
 
     /// <summary>
@@ -158,8 +225,14 @@ public sealed class GroupService
     public async Task SaveGroupAsync(Group group, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(group);
-        await BuildIconsIfDirtyAsync(group, ct);
-        await _repository.SaveAsync(group, ct);
+        var sem = GetGroupLock(group.Id);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await BuildIconsIfDirtyAsync(group, ct);
+            await _repository.SaveAsync(group, ct);
+        }
+        finally { sem.Release(); }
     }
 
     /// <summary>
@@ -168,6 +241,14 @@ public sealed class GroupService
     /// follow-up such as opening the shortcut folder in Explorer.
     /// </summary>
     public async Task<PinResult> PinGroupToTaskbarAsync(Guid groupId, CancellationToken ct = default)
+    {
+        var sem = GetGroupLock(groupId);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
+        try { return await PinGroupToTaskbarLockedAsync(groupId, ct); }
+        finally { sem.Release(); }
+    }
+
+    private async Task<PinResult> PinGroupToTaskbarLockedAsync(Guid groupId, CancellationToken ct)
     {
         var group = await _repository.GetByIdAsync(groupId, ct)
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
@@ -307,6 +388,9 @@ public sealed class GroupService
             // Icons/IconPaths in the backup belong to the machine that
             // exported them; force a rebuild against local targets.
             group.IconCacheDirty = true;
+            // Import intentionally overwrites: stamp now so the repository's
+            // stale-write guard does not reject older backups.
+            group.ModifiedAt = DateTime.UtcNow;
             await BuildIconsIfDirtyAsync(group, ct);
             await _repository.SaveAsync(group, ct);
         }

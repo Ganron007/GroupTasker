@@ -194,7 +194,7 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             {
                 try
                 {
-                    var full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target));
+                    var full = ResolveTargetPath(target, lnk);
                     if (File.Exists(full)) exe = full;
                 }
                 catch { /* unreadable target — keep exe null */ }
@@ -294,7 +294,7 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             {
                 try
                 {
-                    var full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target));
+                    var full = ResolveTargetPath(target, path);
                     if (File.Exists(full)) exe = full;
                 }
                 catch { /* unreadable target — keep exe null */ }
@@ -340,6 +340,30 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             TargetUrl = url,
             Source = DiscoveredAppSource.GameLibrary
         };
+    }
+
+    /// <summary>Resolve a .lnk target: relative paths are relative to the
+    /// .lnk's folder (Windows semantics), not the process CWD.</summary>
+    private static string ResolveTargetPath(string target, string lnkPath)
+    {
+        var expanded = Environment.ExpandEnvironmentVariables(target);
+        return Path.IsPathRooted(expanded)
+            ? Path.GetFullPath(expanded)
+            : Path.GetFullPath(expanded, Path.GetDirectoryName(lnkPath) ?? AppContext.BaseDirectory);
+    }
+
+    /// <summary>First token of a command string, quote-aware:
+    /// <c>"C:\my game\game.exe" -arg</c> -> <c>C:\my game\game.exe</c>.</summary>
+    private static string FirstCommandToken(string command)
+    {
+        var s = command.Trim();
+        if (s.StartsWith('"'))
+        {
+            var end = s.IndexOf('"', 1);
+            return end > 1 ? s[1..end] : s.Trim('"');
+        }
+        var ws = s.IndexOfAny(new[] { ' ', '\t' });
+        return ws >= 0 ? s[..ws] : s;
     }
 
     // ── Steam ───────────────────────────────────────────────────────
@@ -529,7 +553,7 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             EpicManifest? manifest;
             try
             {
-                manifest = JsonSerializer.Deserialize<EpicManifest>(File.ReadAllText(item));
+                manifest = JsonSerializer.Deserialize<EpicManifest>(File.ReadAllText(item), EpicJsonOptions);
             }
             catch
             {
@@ -544,9 +568,11 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             string exe;
             try
             {
-                exe = Path.IsPathRooted(manifest.LaunchExecutable)
-                    ? manifest.LaunchExecutable
-                    : Path.GetFullPath(Path.Combine(manifest.InstallLocation, manifest.LaunchExecutable));
+                // LaunchExecutable can be a command string ("...\game.exe" -arg).
+                var launchExe = FirstCommandToken(manifest.LaunchExecutable);
+                exe = Path.IsPathRooted(launchExe)
+                    ? launchExe
+                    : Path.GetFullPath(Path.Combine(manifest.InstallLocation, launchExe));
             }
             catch
             {
@@ -563,6 +589,8 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             };
         }
     }
+
+    private static readonly JsonSerializerOptions EpicJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     private sealed class EpicManifest
     {
@@ -582,37 +610,43 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
 
             foreach (var gameId in games.GetSubKeyNames())
             {
-                using var game = games.OpenSubKey(gameId);
-                if (game is null) continue;
-
-                var name = game.GetValue("gamename") as string;
-                var install = game.GetValue("path") as string;
-                var exe = game.GetValue("exe") as string ?? game.GetValue("launchCommand") as string;
-                if (string.IsNullOrWhiteSpace(install) || string.IsNullOrWhiteSpace(exe)) continue;
-
-                exe = exe.Trim().Trim('"');
-                string full;
+                // Per-game isolation: one throwing registry read must not
+                // abort every subsequent GOG game.
+                DiscoveredApp? app = null;
                 try
                 {
-                    full = Path.IsPathRooted(exe)
+                    using var game = games.OpenSubKey(gameId);
+                    if (game is null) continue;
+
+                    var name = game.GetValue("gamename") as string;
+                    var install = game.GetValue("path") as string;
+                    var exe = game.GetValue("exe") as string ?? game.GetValue("launchCommand") as string;
+                    if (string.IsNullOrWhiteSpace(install) || string.IsNullOrWhiteSpace(exe)) continue;
+
+                    // launchCommand may be `"C:\game.exe" -arg`: Trim('"')
+                    // left `C:\game.exe" -arg`, which never exists on disk.
+                    exe = FirstCommandToken(exe);
+                    var full = Path.IsPathRooted(exe)
                         ? exe
                         : Path.GetFullPath(Path.Combine(install, exe));
+                    if (!File.Exists(full)) continue;
+
+                    app = new DiscoveredApp
+                    {
+                        DisplayName = string.IsNullOrWhiteSpace(name)
+                            ? Path.GetFileNameWithoutExtension(full)
+                            : name,
+                        ProcessName = Path.GetFileNameWithoutExtension(full),
+                        ExecutablePath = full,
+                        Source = DiscoveredAppSource.GameLibrary
+                    };
                 }
                 catch
                 {
                     continue;
                 }
-                if (!File.Exists(full)) continue;
 
-                yield return new DiscoveredApp
-                {
-                    DisplayName = string.IsNullOrWhiteSpace(name)
-                        ? Path.GetFileNameWithoutExtension(full)
-                        : name,
-                    ProcessName = Path.GetFileNameWithoutExtension(full),
-                    ExecutablePath = full,
-                    Source = DiscoveredAppSource.GameLibrary
-                };
+                if (app is not null) yield return app;
             }
         }
     }

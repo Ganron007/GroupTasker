@@ -28,21 +28,31 @@ public sealed class LauncherSettingsService
 
     public LauncherSettings Load()
     {
-        try
+        // Retry sharing violations briefly: silently falling back to
+        // defaults here is dangerous because the next Save() would then
+        // persist those defaults over the real settings.
+        for (var attempt = 0; ; attempt++)
         {
-            if (File.Exists(_filePath))
+            try
             {
-                var json = File.ReadAllText(_filePath);
-                return JsonSerializer.Deserialize<LauncherSettings>(json, JsonOptions)
-                       ?? new LauncherSettings();
+                if (File.Exists(_filePath))
+                {
+                    var json = File.ReadAllText(_filePath);
+                    return JsonSerializer.Deserialize<LauncherSettings>(json, JsonOptions)
+                           ?? new LauncherSettings();
+                }
+                return new LauncherSettings();
+            }
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 2)
+            {
+                System.Threading.Thread.Sleep(30 * (attempt + 1));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Failed to read launcher settings from {FilePath}", _filePath);
+                return new LauncherSettings();
             }
         }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Failed to read launcher settings from {FilePath}", _filePath);
-        }
-
-        return new LauncherSettings();
     }
 
     public void Save(LauncherSettings settings)

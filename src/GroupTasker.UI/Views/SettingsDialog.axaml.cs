@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -13,18 +14,26 @@ public partial class SettingsDialog : Window
         Opened += async (_, _) =>
         {
             if (DataContext is SettingsViewModel vm)
-                await vm.LoadAsync();
+            {
+                try { await vm.LoadAsync(); }
+                catch (Exception ex)
+                {
+                    vm.ErrorMessage = $"Failed to load settings: {ex.Message}";
+                }
+            }
         };
     }
 
     private void OnCloseClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => Close();
 
-    public static Task ShowAsync(Window owner, SettingsViewModel vm)
+    /// <summary>
+    /// Show modally. The previous non-modal Show() could be orphaned when
+    /// its owner hid to tray, leaving the caller's await hanging forever
+    /// with the dialog unreachable.
+    /// </summary>
+    public static async Task ShowAsync(Window owner, SettingsViewModel vm)
     {
         var dialog = new SettingsDialog { DataContext = vm, Owner = owner };
-        var tcs = new TaskCompletionSource();
-        dialog.Closed += (_, _) => tcs.TrySetResult();
-        dialog.Show();
-        return tcs.Task;
+        await dialog.ShowDialog(owner);
     }
 }

@@ -148,6 +148,42 @@ public class GroupTests
     }
 
     [Fact]
+    public void AddShortcut_SameInstanceTwice_Throws()
+    {
+        var group = new Group { Name = "Tools" };
+        var s = new Shortcut { SourcePath = "a.exe" };
+        group.AddShortcut(s);
+
+        Assert.Throws<ArgumentException>(() => group.AddShortcut(s));
+        Assert.Single(group.Shortcuts);
+    }
+
+    [Fact]
+    public void AddShortcut_DuplicateId_Throws()
+    {
+        var group = new Group { Name = "Tools" };
+        var id = Guid.NewGuid();
+        group.AddShortcut(new Shortcut { Id = id, SourcePath = "a.exe" });
+
+        Assert.Throws<ArgumentException>(() =>
+            group.AddShortcut(new Shortcut { Id = id, SourcePath = "b.exe" }));
+    }
+
+    [Fact]
+    public void ReorderShortcut_SameIndex_ReturnsFalseAndStaysClean()
+    {
+        var group = new Group { Name = "Tools" };
+        var s1 = new Shortcut { SourcePath = "a.exe" };
+        var s2 = new Shortcut { SourcePath = "b.exe" };
+        group.AddShortcut(s1);
+        group.AddShortcut(s2);
+        group.IconCacheDirty = false;
+
+        Assert.False(group.ReorderShortcut(s1.Id, 0));
+        Assert.False(group.IconCacheDirty);
+    }
+
+    [Fact]
     public void Shortcuts_NullInJson_CoalescesToEmpty()
     {
         var group = JsonSerializer.Deserialize<Group>("{\"Name\":\"X\",\"Shortcuts\":null}");

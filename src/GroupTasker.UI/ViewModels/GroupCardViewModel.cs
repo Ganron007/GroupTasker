@@ -43,7 +43,12 @@ public partial class GroupCardViewModel : ViewModelBase
         try
         {
             var bmp = await Task.Run(() => new Avalonia.Media.Imaging.Bitmap(path));
-            await Dispatcher.UIThread.InvokeAsync(() => Icon = bmp);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                var old = Icon;
+                Icon = bmp;
+                old?.Dispose();
+            });
         }
         catch (Exception ex)
         {

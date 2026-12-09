@@ -14,6 +14,8 @@ public partial class LauncherWindow : Window
 {
     private bool _isDragging;
     private bool _isLongPress;
+    private bool _pressCancelled;
+    private int _pressSession;
     private Point _pressPoint;
     private LauncherShortcutViewModel? _pressedShortcut;
     private Border? _pressedBorder;
@@ -28,6 +30,7 @@ public partial class LauncherWindow : Window
         Deactivated += OnDeactivated;
         KeyDown += OnKeyDown;
         Opened += OnOpened;
+        Closed += (_, _) => CancelLongPress();
     }
 
     private void OnOpened(object? sender, EventArgs e)
@@ -172,17 +175,28 @@ public partial class LauncherWindow : Window
         if (border.DataContext is not LauncherShortcutViewModel vm) return;
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
 
-        _pressPoint = e.GetPosition(border);
+        // Press point in ItemsControl space: mixing border-local press
+        // coordinates with ItemsControl move coordinates offset the drag
+        // by the item's slot position (icon teleported from the cursor).
+        _pressPoint = e.GetPosition(ShortcutsItemsControl);
         _pressedShortcut = vm;
         _pressedBorder = border;
         _pressedIndex = ShortcutsItemsControl.Items.IndexOf(vm);
         _isLongPress = false;
         _isDragging = false;
+        _pressCancelled = false;
+        var session = ++_pressSession;
+
+        // Capture so moves/releases outside the border still reach us;
+        // without it a drag released elsewhere stuck _isDragging=true.
+        e.Pointer.Capture(border);
 
         _longPressTimer = new Timer(_ =>
         {
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
+                // A queued callback from an earlier press must not arm this one.
+                if (session != _pressSession || _pressCancelled) return;
                 if (_pressedShortcut is not null && _pressedBorder is not null)
                 {
                     _isLongPress = true;
@@ -208,6 +222,9 @@ public partial class LauncherWindow : Window
         {
             if (Math.Abs(diff.X) > DragThreshold || Math.Abs(diff.Y) > DragThreshold)
             {
+                // Moved before long-press armed: this was a drag attempt,
+                // not a click — release must not launch the app.
+                _pressCancelled = true;
                 CancelLongPress();
                 return;
             }
@@ -233,7 +250,9 @@ public partial class LauncherWindow : Window
 
         if (pressed is not null && _pressedBorder is not null)
         {
-            _pressedBorder.Opacity = 1.0;
+            // ClearValue (not Opacity=1.0): a local 1.0 would permanently
+            // override the bound IconOpacity and undim "dead" shortcuts.
+            _pressedBorder.ClearValue(Visual.OpacityProperty);
             _pressedBorder.ZIndex = 0;
             _pressedBorder.RenderTransform = null;
         }
@@ -246,15 +265,36 @@ public partial class LauncherWindow : Window
                 vm.ReorderCommand.Execute((pressedIdx, dropIndex));
             }
         }
-        else if (!wasLongPress && pressed is not null)
+        else if (!wasLongPress && !_pressCancelled && pressed is not null)
         {
             pressed.LaunchCommand.Execute(null);
         }
 
+        ResetPressState();
+        e.Handled = true;
+    }
+
+    private void OnShortcutCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        // Capture lost without a release on the border (press cancelled by
+        // the OS/window): abandon the press — no launch, no reorder.
+        if (_pressedBorder is null) return;
+
+        CancelLongPress();
+        _pressedBorder.ClearValue(Visual.OpacityProperty);
+        _pressedBorder.ZIndex = 0;
+        _pressedBorder.RenderTransform = null;
+        ResetPressState();
+    }
+
+    private void ResetPressState()
+    {
         _isDragging = false;
+        _isLongPress = false;
+        _pressCancelled = false;
+        _pressSession++;
         _pressedShortcut = null;
         _pressedBorder = null;
-        e.Handled = true;
     }
 
     private void CancelLongPress()
@@ -263,34 +303,37 @@ public partial class LauncherWindow : Window
         _longPressTimer = null;
     }
 
+    /// <summary>
+    /// Nearest cell centre to the drop point (row+column aware for the
+    /// 7-column WrapPanel). The old Y-only midpoint walk ignored X (snapped
+    /// to row starts) and tested the container's RenderTransform, which was
+    /// never set there (it was set on the inner Border), making it dead code.
+    /// </summary>
     private int CalculateDropIndex(Point currentPoint)
     {
         var items = ShortcutsItemsControl.Items;
         if (items.Count == 0) return 0;
 
+        var best = items.Count - 1;
+        var bestDistSq = double.MaxValue;
+
         for (var i = 0; i < items.Count; i++)
         {
-            var container = ShortcutsItemsControl.ContainerFromIndex(i) as ContentPresenter;
-            if (container is null) continue;
+            if (ShortcutsItemsControl.ContainerFromIndex(i) is not ContentPresenter container)
+                continue;
 
-            Rect bounds;
-            if (container.RenderTransform is TranslateTransform transform)
+            var topLeft = container.TranslatePoint(new Point(0, 0), ShortcutsItemsControl)
+                          ?? new Point(container.Bounds.Left, container.Bounds.Top);
+            var dx = currentPoint.X - (topLeft.X + container.Bounds.Width / 2);
+            var dy = currentPoint.Y - (topLeft.Y + container.Bounds.Height / 2);
+            var distSq = dx * dx + dy * dy;
+            if (distSq < bestDistSq)
             {
-                bounds = new Rect(
-                    container.Bounds.Left + transform.X,
-                    container.Bounds.Top + transform.Y,
-                    container.Bounds.Width,
-                    container.Bounds.Height);
+                bestDistSq = distSq;
+                best = i;
             }
-            else
-            {
-                bounds = container.Bounds;
-            }
-
-            if (currentPoint.Y < bounds.Top + bounds.Height / 2)
-                return i;
         }
 
-        return items.Count - 1;
+        return best;
     }
 }

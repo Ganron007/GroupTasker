@@ -113,8 +113,7 @@ public sealed class IconCacheService : IIconCacheService
 
                     using var ms = new MemoryStream();
                     IconFactory.SavePngsAsIcon(bitmaps, ms);
-                    File.WriteAllBytes(iconPath + ".tmp", ms.ToArray());
-                    File.Move(iconPath + ".tmp", iconPath, overwrite: true);
+                    SaveAtomicBytes(ms.ToArray(), iconPath);
                 }
                 catch (Exception ex)
                 {
@@ -133,8 +132,7 @@ public sealed class IconCacheService : IIconCacheService
 
                     using var ms = new MemoryStream();
                     IconFactory.SavePngsAsIcon(bitmaps, ms);
-                    File.WriteAllBytes(iconPath + ".tmp", ms.ToArray());
-                    File.Move(iconPath + ".tmp", iconPath, overwrite: true);
+                    SaveAtomicBytes(ms.ToArray(), iconPath);
                 }
                 finally
                 {
@@ -164,7 +162,7 @@ public sealed class IconCacheService : IIconCacheService
             shortcut.IconPath = await GetIconPathAsync(shortcut, groupPath, ct).ConfigureAwait(false);
         }
 
-        await BuildGroupIconAsync(group, groupPath, ct).ConfigureAwait(false);
+        group.IconPath = await BuildGroupIconAsync(group, groupPath, ct).ConfigureAwait(false);
         group.MarkIconCacheClean();
     }
 

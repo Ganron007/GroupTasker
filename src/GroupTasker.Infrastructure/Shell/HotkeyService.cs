@@ -18,7 +18,7 @@ public sealed class HotkeyService : IHotkeyService
 
     private readonly ILogger _logger;
     private readonly object _gate = new();
-    private IntPtr _hwnd;
+    private volatile IntPtr _hwnd;
     private Thread? _thread;
     private CancellationTokenSource? _cts;
     private HotkeyBinding? _current;
@@ -36,11 +36,21 @@ public sealed class HotkeyService : IHotkeyService
     public bool TryRegister(HotkeyBinding binding)
     {
         ArgumentNullException.ThrowIfNull(binding);
-        if (_disposed) throw new ObjectDisposedException(nameof(HotkeyService));
 
         lock (_gate)
         {
-            EnsureMessageWindow();
+            if (_disposed) throw new ObjectDisposedException(nameof(HotkeyService));
+
+            // Never RegisterHotKey with a null/dead window: hWnd==NULL
+            // associates the hotkey with the *calling* thread's queue,
+            // which this service does not pump, so registration would
+            // report success while HotkeyPressed never fires.
+            if (!EnsureMessageWindow())
+            {
+                _logger.Error("Hotkey message window unavailable; not registering {Hotkey}", binding);
+                return false;
+            }
+
             UnregisterNoLock();
             var mods = (uint)binding.Modifiers | MOD_NOREPEAT;
             var ok = RegisterHotKey(_hwnd, HotkeyId, mods, (uint)binding.Key);
@@ -72,9 +82,9 @@ public sealed class HotkeyService : IHotkeyService
         _current = null;
     }
 
-    private void EnsureMessageWindow()
+    private bool EnsureMessageWindow()
     {
-        if (_hwnd != IntPtr.Zero && _thread?.IsAlive == true) return;
+        if (_hwnd != IntPtr.Zero && _thread?.IsAlive == true) return true;
 
         _cts = new CancellationTokenSource();
         var ready = new ManualResetEventSlim(false);
@@ -84,7 +94,8 @@ public sealed class HotkeyService : IHotkeyService
             Name = "GroupTasker.HotkeyMessagePump"
         };
         _thread.Start();
-        ready.Wait(TimeSpan.FromSeconds(2));
+        var signaled = ready.Wait(TimeSpan.FromSeconds(2));
+        return signaled && _hwnd != IntPtr.Zero;
     }
 
     private void MessagePumpThread(ManualResetEventSlim ready, CancellationToken ct)
@@ -133,14 +144,25 @@ public sealed class HotkeyService : IHotkeyService
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        Thread? thread;
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            thread = _thread;
+            cts = _cts;
+        }
+
         Unregister();
-        try { _cts?.Cancel(); } catch { /* ignore */ }
-        // Give the message pump a moment to exit; the thread is a background thread
-        // so it won't keep the process alive.
-        _thread?.Join(TimeSpan.FromSeconds(1));
-        _cts?.Dispose();
+        try { cts?.Cancel(); } catch { /* ignore */ }
+
+        // Give the message pump a moment to exit; the thread is a background
+        // thread so it won't keep the process alive. Never join ourselves
+        // (Dispose can be called from inside a HotkeyPressed handler).
+        if (thread is not null && Thread.CurrentThread != thread)
+            thread.Join(TimeSpan.FromSeconds(1));
+        cts?.Dispose();
     }
 
     // --- Win32 ---

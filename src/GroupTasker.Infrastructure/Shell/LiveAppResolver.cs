@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
+using System.Xml;
 using GroupTasker.Domain.Interfaces;
 using Microsoft.Win32;
 
@@ -48,10 +49,29 @@ public sealed class LiveAppResolver : ILiveAppResolver
 
     private static string? ResolveFromRunningProcess(string name)
     {
+        // Try the family-derived name first, then the AppId ("!Claude" ->
+        // process "Claude"), which matches more often than the full family.
+        var candidates = new List<string> { StripAumiToProcessName(name) };
+        var bang = name.IndexOf('!');
+        if (bang >= 0 && bang + 1 < name.Length)
+        {
+            var appId = name[(bang + 1)..].Trim();
+            if (appId.Length > 0 && !candidates.Contains(appId))
+                candidates.Add(appId);
+        }
+
+        foreach (var processName in candidates)
+        {
+            var hit = ResolveFromRunningProcessByName(processName);
+            if (hit is not null) return hit;
+        }
+        return null;
+    }
+
+    private static string? ResolveFromRunningProcessByName(string processName)
+    {
         try
         {
-            var processName = StripAumiToProcessName(name);
-
             var processes = Process.GetProcessesByName(processName);
             if (processes.Length == 0) return null;
 
@@ -114,32 +134,42 @@ public sealed class LiveAppResolver : ILiveAppResolver
             // the "!" which the manifest stores in AppxManifest.xml. Since
             // we don't have a guarantee the AppId is "App", we accept any
             // *.exe under app/ that matches the family.
-            var appsDir = @"C:\Program Files\WindowsApps";
+            // System drive is not always C:; derive from Program Files.
+            var appsDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
             if (!Directory.Exists(appsDir)) return null;
 
             // Find package folders that end in the family suffix.
             // Format: {Name}_{Version}_{Arch}__{FamilyName}
+            // Lexical descending order ranks 1.9 above 1.10; parse versions.
             var candidates = Directory.EnumerateDirectories(appsDir)
                 .Where(d =>
                 {
                     var name = Path.GetFileName(d);
                     return name.EndsWith("__" + family, StringComparison.OrdinalIgnoreCase);
                 })
-                .OrderByDescending(d => d)  // newest version first
+                .OrderByDescending(d => ParsePackageVersion(Path.GetFileName(d)))
+                .ThenByDescending(d => d, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             if (candidates.Count == 0) return null;
 
-            // Look in the first candidate for app\*.exe
+            var appId = aumi.Contains('!') ? aumi.Split('!', 2)[1] : null;
+
             foreach (var dir in candidates)
             {
+                // Preferred: the manifest's declared executable for this AppId.
+                var fromManifest = TryGetManifestExecutable(dir, appId);
+                if (fromManifest is not null) return fromManifest;
+
+                // Fallback: largest exe under app\ (main binary is usually biggest).
                 var appSubdir = Path.Combine(dir, "app");
                 if (!Directory.Exists(appSubdir)) continue;
 
                 try
                 {
                     var exe = Directory.EnumerateFiles(appSubdir, "*.exe")
-                        .OrderByDescending(f => new FileInfo(f).Length)  // main exe is largest
+                        .OrderByDescending(f => new FileInfo(f).Length)
                         .FirstOrDefault();
                     if (exe is not null && File.Exists(exe)) return exe;
                 }
@@ -205,6 +235,55 @@ public sealed class LiveAppResolver : ILiveAppResolver
         {
         }
         return null;
+    }
+
+    /// <summary>Parse the Version token from "{Name}_{Version}_{Arch}__{Family}".</summary>
+    private static Version ParsePackageVersion(string folderName)
+    {
+        var parts = folderName.Split('_');
+        return parts.Length > 1 && Version.TryParse(parts[1], out var v) ? v : new Version(0, 0);
+    }
+
+    /// <summary>
+    /// Read the executable declared for <paramref name="appId"/> in the
+    /// package's AppxManifest.xml (falling back to the first Application).
+    /// Safer than "largest exe under app\": packages whose binary lives
+    /// elsewhere, or with a large helper exe, resolve correctly.
+    /// </summary>
+    private static string? TryGetManifestExecutable(string packageDir, string? appId)
+    {
+        try
+        {
+            var manifestPath = Path.Combine(packageDir, "AppxManifest.xml");
+            if (!File.Exists(manifestPath)) return null;
+
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit };
+            using var reader = XmlReader.Create(manifestPath, settings);
+            var doc = new XmlDocument { XmlResolver = null };
+            doc.Load(reader);
+
+            string? fallback = null;
+            foreach (XmlNode node in doc.GetElementsByTagName("Application"))
+            {
+                var exe = node.Attributes?["Executable"]?.Value;
+                if (string.IsNullOrEmpty(exe)) continue;
+                if (appId is not null
+                    && string.Equals(node.Attributes?["Id"]?.Value, appId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var path = Path.Combine(packageDir, exe);
+                    return File.Exists(path) ? path : null;
+                }
+                fallback ??= exe;
+            }
+
+            if (fallback is null) return null;
+            var fallbackPath = Path.Combine(packageDir, fallback);
+            return File.Exists(fallbackPath) ? fallbackPath : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string StripAumiToProcessName(string aumi)

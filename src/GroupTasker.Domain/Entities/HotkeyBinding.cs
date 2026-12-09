@@ -14,6 +14,8 @@ public sealed class HotkeyBinding : IEquatable<HotkeyBinding>
     {
         if (key <= 0)
             throw new ArgumentOutOfRangeException(nameof(key), "Key must be a positive virtual-key code.");
+        if (modifiers == HotkeyModifiers.None)
+            throw new ArgumentException("A hotkey binding requires at least one modifier (a bare key would steal too many keystrokes).", nameof(modifiers));
 
         var nonMod = modifiers & ~HotkeyModifiers.Control & ~HotkeyModifiers.Alt & ~HotkeyModifiers.Shift & ~HotkeyModifiers.Win;
         if (nonMod != HotkeyModifiers.None)

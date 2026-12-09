@@ -20,6 +20,7 @@ public partial class GroupConfiguratorWindow : Window
     public GroupConfiguratorWindow()
     {
         InitializeComponent();
+        Closed += (_, _) => CleanupDrag();
 
         DataContextChanged += (_, _) =>
         {
@@ -52,8 +53,14 @@ public partial class GroupConfiguratorWindow : Window
         _isDragging = false;
         _lastDropIndex = -1;
 
+        // Capture: without it, releasing outside the row (or over the
+        // drop-indicator overlay) lost the release and stuck the drag.
+        e.Pointer.Capture(border);
+
         e.Handled = true;
     }
+
+    private void OnShortcutCaptureLost(object? sender, PointerCaptureLostEventArgs e) => CleanupDrag();
 
     private void OnShortcutPointerMoved(object? sender, PointerEventArgs e)
     {
@@ -150,7 +157,7 @@ public partial class GroupConfiguratorWindow : Window
     {
         if (_draggedContainer is not null)
         {
-            _draggedContainer.Opacity = 1.0;
+            _draggedContainer.ClearValue(Visual.OpacityProperty);
             _draggedContainer.ZIndex = 0;
             _draggedContainer.RenderTransform = null;
         }

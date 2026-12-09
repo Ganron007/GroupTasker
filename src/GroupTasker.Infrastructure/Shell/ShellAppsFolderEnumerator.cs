@@ -23,16 +23,17 @@ public sealed class ShellAppsFolderEnumerator : IStoreAppEnumerator
     public IReadOnlyList<DiscoveredApp> Enumerate()
     {
         var results = new List<DiscoveredApp>();
-        object? items = null;
+        object? shellApp = null, folder = null, items = null;
+
         try
         {
             var shellType = Type.GetTypeFromProgID("Shell.Application");
             if (shellType is null) return results;
 
-            var shellApp = Activator.CreateInstance(shellType);
+            shellApp = Activator.CreateInstance(shellType);
             if (shellApp is null) return results;
 
-            var folder = shellType.InvokeMember(
+            folder = shellType.InvokeMember(
                 "NameSpace",
                 BindingFlags.InvokeMethod,
                 null,
@@ -46,83 +47,104 @@ public sealed class ShellAppsFolderEnumerator : IStoreAppEnumerator
                 null,
                 folder,
                 null);
+            if (items is null) return results;
+
+            // Read each item, then release it immediately: ~307 FolderItems
+            // must not all stay alive for the whole scan (the old code
+            // claimed to release via Marshal.ReleaseComObject but never did).
+            foreach (var item in EnumerateCom(items))
+            {
+                try
+                {
+                    var app = TryReadItem(item);
+                    if (app is not null) results.Add(app);
+                }
+                finally
+                {
+                    ComRelease.Release(item);
+                }
+            }
+
+            return results;
         }
         catch
         {
             return results;
         }
-
-        if (items is null) return results;
-
-        // Enumerate via IEnumVARIANT (Shell.FolderItems) so we can release
-        // each COM item after reading its properties — this avoids holding
-        // 307 FolderItem wrappers in memory.
-        foreach (var item in EnumerateCom(items))
+        finally
         {
-            DiscoveredApp? app = null;
-            try
-            {
-                var itemType = item.GetType();
-                var name = itemType.InvokeMember(
-                    "Name", BindingFlags.GetProperty, null, item, null) as string;
-                if (string.IsNullOrWhiteSpace(name)) continue;
-
-                // System.AppUserModel.ID is the canonical AUMI; fall back to
-                // Path which is the same value for AppsFolder items.
-                var aumi = itemType.InvokeMember(
-                    "ExtendedProperty",
-                    BindingFlags.InvokeMethod,
-                    null,
-                    item,
-                    new object[] { "System.AppUserModel.ID" }) as string;
-                if (string.IsNullOrWhiteSpace(aumi))
-                {
-                    aumi = itemType.InvokeMember(
-                        "Path", BindingFlags.GetProperty, null, item, null) as string;
-                }
-                if (string.IsNullOrWhiteSpace(aumi)) continue;
-
-                app = new DiscoveredApp
-                {
-                    DisplayName = name,
-                    Aumi = aumi,
-                    // Some AppsFolder items (Steam-pinned games) expose a launcher
-                    // protocol URL (steam://rungameid/…) instead of a real AUMI.
-                    // Carry it so duplicates from other sources can merge on it.
-                    TargetUrl = aumi.Contains("://", StringComparison.Ordinal)
-                        ? aumi
-                        : null,
-                    ProcessName = name,
-                    ExecutablePath = null,
-                    Source = DiscoveredAppSource.StoreApp
-                };
-            }
-            catch
-            {
-                // Skip unreadable / permission-denied entries
-            }
-
-            if (app is not null) results.Add(app);
+            ComRelease.Release(items);
+            ComRelease.Release(folder);
+            ComRelease.Release(shellApp);
         }
+    }
 
-        return results;
+    private static DiscoveredApp? TryReadItem(object item)
+    {
+        try
+        {
+            var itemType = item.GetType();
+            var name = itemType.InvokeMember(
+                "Name", BindingFlags.GetProperty, null, item, null) as string;
+            if (string.IsNullOrWhiteSpace(name)) return null;
+
+            // System.AppUserModel.ID is the canonical AUMI; fall back to
+            // Path which is the same value for AppsFolder items.
+            var aumi = itemType.InvokeMember(
+                "ExtendedProperty",
+                BindingFlags.InvokeMethod,
+                null,
+                item,
+                new object[] { "System.AppUserModel.ID" }) as string;
+            if (string.IsNullOrWhiteSpace(aumi))
+            {
+                aumi = itemType.InvokeMember(
+                    "Path", BindingFlags.GetProperty, null, item, null) as string;
+            }
+            if (string.IsNullOrWhiteSpace(aumi)) return null;
+
+            return new DiscoveredApp
+            {
+                DisplayName = name,
+                Aumi = aumi,
+                // Some AppsFolder items (Steam-pinned games) expose a launcher
+                // protocol URL (steam://rungameid/…) instead of a real AUMI.
+                // Carry it so duplicates from other sources can merge on it.
+                TargetUrl = aumi.Contains("://", StringComparison.Ordinal)
+                    ? aumi
+                    : null,
+                ProcessName = name,
+                ExecutablePath = null,
+                Source = DiscoveredAppSource.StoreApp
+            };
+        }
+        catch
+        {
+            // Skip unreadable / permission-denied entries
+            return null;
+        }
     }
 
     /// <summary>
-    /// Iterate a COM collection (Shell.FolderItems) without holding every
-    /// item alive. Uses the standard IEnumVARIANT pattern.
+    /// Iterate a COM collection (Shell.FolderItems) by index. Callers own
+    /// releasing each yielded item (see ComRelease).
     /// </summary>
     private static IEnumerable<object> EnumerateCom(object items)
     {
-        // Shell.FolderItems implements IEnumVARIANT via the dispatch interface.
-        // The simplest reliable way to iterate is to call the default indexed
-        // property from 0 to Count-1, releasing each item via Marshal.ReleaseComObject.
         var itemsType = items.GetType();
-        var countObj = itemsType.InvokeMember(
-            "Count", BindingFlags.GetProperty, null, items, null);
-        if (countObj is null) yield break;
+
         int count;
-        try { count = (int)countObj; } catch { yield break; }
+        try
+        {
+            var countObj = itemsType.InvokeMember(
+                "Count", BindingFlags.GetProperty, null, items, null);
+            if (countObj is null) yield break;
+            count = (int)countObj;
+        }
+        catch
+        {
+            yield break;
+        }
 
         for (var i = 0; i < count; i++)
         {

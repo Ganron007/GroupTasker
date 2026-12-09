@@ -61,6 +61,13 @@ public sealed class Group
     public void AddShortcut(Shortcut shortcut)
     {
         ArgumentNullException.ThrowIfNull(shortcut);
+        // Same instance twice would share one SortOrder slot; duplicate Ids
+        // break RemoveShortcut (removes both) and the Id-keyed icon cache.
+        if (Shortcuts.Contains(shortcut))
+            throw new ArgumentException("This shortcut instance is already in the group.", nameof(shortcut));
+        if (Shortcuts.Any(s => s.Id == shortcut.Id))
+            throw new ArgumentException($"A shortcut with Id {shortcut.Id} is already in the group.", nameof(shortcut));
+
         Shortcuts.Add(shortcut);
         shortcut.SortOrder = Shortcuts.Count - 1;
         MarkModified();
@@ -79,18 +86,27 @@ public sealed class Group
         return removed;
     }
 
-    public void ReorderShortcut(Guid shortcutId, int newIndex)
+    /// <returns>True when the shortcut actually moved (a no-op move to the
+    /// same index must not mark modified / dirty or trigger a save).</returns>
+    public bool ReorderShortcut(Guid shortcutId, int newIndex)
     {
-        var shortcut = Shortcuts.Find(s => s.Id == shortcutId);
-        if (shortcut is null) return;
+        var currentIndex = Shortcuts.FindIndex(s => s.Id == shortcutId);
+        if (currentIndex < 0) return false;
 
-        Shortcuts.Remove(shortcut);
-        Shortcuts.Insert(Math.Clamp(newIndex, 0, Shortcuts.Count), shortcut);
+        // After removal the list has Count-1 items; clamping to that range
+        // allows moving to the very end.
+        var target = Math.Clamp(newIndex, 0, Shortcuts.Count - 1);
+        if (target == currentIndex) return false;
+
+        var shortcut = Shortcuts[currentIndex];
+        Shortcuts.RemoveAt(currentIndex);
+        Shortcuts.Insert(target, shortcut);
 
         for (var i = 0; i < Shortcuts.Count; i++)
             Shortcuts[i].SortOrder = i;
 
         MarkModified();
+        return true;
     }
 
     /// <summary>
@@ -107,6 +123,8 @@ public sealed class Group
         var materialized = shortcuts.ToList();
         if (materialized.Any(s => s is null))
             throw new ArgumentException("Shortcuts cannot contain null entries.", nameof(shortcuts));
+        if (materialized.GroupBy(s => s.Id).Any(g => g.Key == Guid.Empty || g.Count() > 1))
+            throw new ArgumentException("Shortcuts cannot contain empty or duplicate Ids.", nameof(shortcuts));
 
         Shortcuts.Clear();
         for (var i = 0; i < materialized.Count; i++)

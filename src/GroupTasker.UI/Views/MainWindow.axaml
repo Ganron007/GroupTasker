@@ -125,6 +125,15 @@
 
         <!-- Bottom Bar -->
         <Border Grid.Row="2" Background="#0D0D0D" Padding="32,16">
+          <StackPanel>
+            <TextBlock Text="{Binding ErrorMessage}"
+                       Foreground="#E06C6C" FontSize="12" TextWrapping="Wrap"
+                       Margin="0,0,0,8"
+                       IsVisible="{Binding ErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+            <TextBlock Text="{Binding StatusMessage}"
+                       Foreground="#6FAF6F" FontSize="12" TextWrapping="Wrap"
+                       Margin="0,0,0,8"
+                       IsVisible="{Binding StatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
             <Grid ColumnDefinitions="*,Auto,Auto,Auto">
                 <Button Grid.Column="0" Content="+ Add Group"
                         Command="{Binding AddGroupCommand}"
@@ -145,6 +154,7 @@
                         Classes="Secondary"
                         AutomationProperties.Name="Open settings (global hotkey, primary group, tray, auto-start)" />
             </Grid>
+          </StackPanel>
         </Border>
     </Grid>
 

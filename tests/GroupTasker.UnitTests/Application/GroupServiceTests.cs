@@ -154,6 +154,23 @@ public class GroupServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ReorderShortcutAsync_NoOp_DoesNotSave()
+    {
+        var shortcuts = new[]
+        {
+            _shortcutSvc.Resolve("a.exe"),
+            _shortcutSvc.Resolve("b.exe")
+        };
+        var group = await _svc.CreateGroupAsync("Tools", shortcuts);
+        var saveCount = _repo.SaveCallCount;
+
+        // b is already at index 1: moving it to 1 changes nothing.
+        await _svc.ReorderShortcutAsync(group.Id, group.Shortcuts[1].Id, 1);
+
+        Assert.Equal(saveCount, _repo.SaveCallCount);
+    }
+
+    [Fact]
     public async Task ReorderShortcutAsync_ThrowsWhenGroupMissing()
     {
         await Assert.ThrowsAsync<InvalidOperationException>(

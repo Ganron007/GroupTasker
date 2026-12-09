@@ -38,12 +38,13 @@ public sealed class WindowsAppActivator : IAppActivator
         if (string.IsNullOrWhiteSpace(appUserModelId)) return false;
         if (!appUserModelId.Contains('!')) return false;
 
+        object? instance = null;
         try
         {
             var type = System.Type.GetTypeFromCLSID(CLSID_ApplicationActivationManager);
             if (type is null) return false;
 
-            var instance = System.Activator.CreateInstance(type);
+            instance = System.Activator.CreateInstance(type);
             if (instance is null) return false;
 
             // Direct cast to the v-table COM interface. The runtime creates
@@ -58,6 +59,10 @@ public sealed class WindowsAppActivator : IAppActivator
         {
             return false;
         }
+        finally
+        {
+            ComRelease.Release(instance);
+        }
     }
 
     public string? TryGetAumiFromLink(string lnkPath)
@@ -67,14 +72,15 @@ public sealed class WindowsAppActivator : IAppActivator
         // Use Shell.Application automation to read the System.AppUserModel.ID
         // property of a taskbar .lnk. This is the same automation surface that
         // Explorer uses and is reliable across Win10/11.
+        object? shellApp = null, folder = null, items = null, item = null;
         try
         {
             var shellType = System.Type.GetTypeFromProgID("Shell.Application");
             if (shellType is null) return null;
-            var shellApp = Activator.CreateInstance(shellType);
+            shellApp = Activator.CreateInstance(shellType);
             if (shellApp is null) return null;
 
-            var folder = shellType.InvokeMember(
+            folder = shellType.InvokeMember(
                 "NameSpace",
                 System.Reflection.BindingFlags.InvokeMethod,
                 null,
@@ -82,7 +88,7 @@ public sealed class WindowsAppActivator : IAppActivator
                 new object[] { Path.GetDirectoryName(lnkPath) ?? "" });
             if (folder is null) return null;
 
-            var items = folder.GetType().InvokeMember(
+            items = folder.GetType().InvokeMember(
                 "Items",
                 System.Reflection.BindingFlags.InvokeMethod,
                 null,
@@ -90,7 +96,7 @@ public sealed class WindowsAppActivator : IAppActivator
                 null);
             if (items is null) return null;
 
-            var item = items.GetType().InvokeMember(
+            item = items.GetType().InvokeMember(
                 "Item",
                 System.Reflection.BindingFlags.InvokeMethod,
                 null,
@@ -110,6 +116,13 @@ public sealed class WindowsAppActivator : IAppActivator
         catch
         {
             return null;
+        }
+        finally
+        {
+            ComRelease.Release(item);
+            ComRelease.Release(items);
+            ComRelease.Release(folder);
+            ComRelease.Release(shellApp);
         }
     }
 

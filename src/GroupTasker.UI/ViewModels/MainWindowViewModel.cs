@@ -22,9 +22,13 @@ public partial class MainWindowViewModel : ViewModelBase
     private readonly IHotkeyService _hotkeyService;
     private readonly IGroupRepository _repository;
     private readonly ILogger _logger;
+    private readonly Action? _onGroupsChanged;
 
     [ObservableProperty]
     private ObservableCollection<GroupCardViewModel> _groups = [];
+
+    [ObservableProperty] private string? _errorMessage;
+    [ObservableProperty] private string? _statusMessage;
 
     /// <summary>"v1.1.0" — bound by the header and the window title.</summary>
     public string VersionLabel => AppInfo.VersionLabel;
@@ -38,7 +42,8 @@ public partial class MainWindowViewModel : ViewModelBase
         LauncherSettingsService settingsService,
         IHotkeyService hotkeyService,
         IGroupRepository repository,
-        ILogger logger)
+        ILogger logger,
+        Action? onGroupsChanged = null)
     {
         _groupService = groupService;
         _configuratorFactory = configuratorFactory;
@@ -46,6 +51,7 @@ public partial class MainWindowViewModel : ViewModelBase
         _hotkeyService = hotkeyService;
         _repository = repository;
         _logger = logger;
+        _onGroupsChanged = onGroupsChanged;
     }
 
     [RelayCommand]
@@ -53,6 +59,7 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         try
         {
+            ErrorMessage = null;
             var all = await _groupService.GetAllGroupsAsync();
             Groups = new ObservableCollection<GroupCardViewModel>(
                 all.Select(g => new GroupCardViewModel(g, _groupService)));
@@ -62,8 +69,12 @@ public partial class MainWindowViewModel : ViewModelBase
             // Called from async-void Loaded handlers: never crash the app
             // (or leave a blank window) because one directory scan failed.
             _logger.Error(ex, "Failed to load groups");
+            ErrorMessage = $"Failed to load groups: {ex.Message}";
             Groups = [];
         }
+
+        // Keep the tray menu (names, primary checkmark, deletions) in sync.
+        _onGroupsChanged?.Invoke();
     }
 
     [RelayCommand]
@@ -76,7 +87,10 @@ public partial class MainWindowViewModel : ViewModelBase
         var window = new Views.GroupConfiguratorWindow { DataContext = configVm };
         var result = await window.ShowDialog<bool>(owner);
         if (result && configVm.SavedGroup is not null)
+        {
             Groups.Add(new GroupCardViewModel(configVm.SavedGroup, _groupService));
+            _onGroupsChanged?.Invoke();
+        }
     }
 
     [RelayCommand]
@@ -88,8 +102,18 @@ public partial class MainWindowViewModel : ViewModelBase
 
         var configVm = _configuratorFactory.CreateForExisting(card.DomainGroup);
         var window = new Views.GroupConfiguratorWindow { DataContext = configVm };
-        await window.ShowDialog<bool>(owner);
-        card.Refresh();
+        var result = await window.ShowDialog<bool>(owner);
+        if (result)
+        {
+            card.Refresh();
+            _onGroupsChanged?.Invoke();
+        }
+        else
+        {
+            // Cancelled (or save failed after mutating the shared entity):
+            // resync from disk instead of displaying unsaved values.
+            await LoadGroups();
+        }
     }
 
     [RelayCommand]
@@ -108,6 +132,7 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             await _groupService.DeleteGroupAsync(card.DomainGroup.Id);
             Groups.Remove(card);
+            _onGroupsChanged?.Invoke();
         }
     }
 
@@ -124,7 +149,7 @@ public partial class MainWindowViewModel : ViewModelBase
         var owner = GetMainWindow();
         if (owner is null) return;
 
-        var settingsVm = new SettingsViewModel(_settingsService, _hotkeyService, _repository, _logger);
+        var settingsVm = new SettingsViewModel(_settingsService, _hotkeyService, _repository, _logger, _onGroupsChanged);
         await Views.SettingsDialog.ShowAsync(owner, settingsVm);
     }
 
@@ -152,11 +177,15 @@ public partial class MainWindowViewModel : ViewModelBase
 
         try
         {
+            ErrorMessage = null;
+            StatusMessage = null;
             await _groupService.ExportGroupsAsync(file.Path.LocalPath);
+            StatusMessage = "Groups exported.";
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Export failed");
+            ErrorMessage = $"Export failed: {ex.Message}";
         }
     }
 
@@ -183,15 +212,19 @@ public partial class MainWindowViewModel : ViewModelBase
 
         try
         {
-            await _groupService.ImportGroupsAsync(files[0].Path.LocalPath);
+            ErrorMessage = null;
+            StatusMessage = null;
+            var count = await _groupService.ImportGroupsAsync(files[0].Path.LocalPath);
+            StatusMessage = $"Imported {count} group(s).";
             await LoadGroups();
+            StatusMessage = $"Imported {count} group(s).";
         }
         catch (Exception ex)
         {
-            // Validation failures land here with an actionable message;
-            // at minimum they are now in the persistent log, not Debug-only.
             _logger.Error(ex, "Import failed");
+            ErrorMessage = $"Import failed: {ex.Message}";
             await LoadGroups();
+            ErrorMessage = $"Import failed: {ex.Message}";
         }
     }
 
