@@ -1,5 +1,7 @@
 # Local-only notes (not part of the repository)
 CHANGELOG.md
+reports/
+research_notes/
 
 # Build outputs
 bin/
