@@ -20,22 +20,29 @@ public static class ShellLinkInterop
         string? arguments = null)
     {
         var shortcut = (IShellLinkW)new CShellLink();
-        shortcut.SetPath(targetPath);
-        shortcut.SetDescription(description);
-        shortcut.SetWorkingDirectory(workingDirectory);
-        shortcut.SetIconLocation(iconLocation, 0);
+        try
+        {
+            shortcut.SetPath(targetPath);
+            shortcut.SetDescription(description);
+            shortcut.SetWorkingDirectory(workingDirectory);
+            shortcut.SetIconLocation(iconLocation, 0);
 
-        if (arguments is not null)
-            shortcut.SetArguments(arguments);
+            if (arguments is not null)
+                shortcut.SetArguments(arguments);
 
-        var propertyStore = (IPropertyStore)shortcut;
-        using var propVariant = new PropVariant(appUserModelId);
-        var key = PropertyKey.AppUserModelId;
-        propertyStore.SetValue(ref key, ref propVariant.Value);
-        propertyStore.Commit();
+            var propertyStore = (IPropertyStore)shortcut;
+            using var propVariant = new PropVariant(appUserModelId);
+            var key = PropertyKey.AppUserModelId;
+            propertyStore.SetValue(ref key, ref propVariant.Value);
+            propertyStore.Commit();
 
-        var persistFile = (IPersistFile)shortcut;
-        persistFile.Save(savePath, true);
+            var persistFile = (IPersistFile)shortcut;
+            persistFile.Save(savePath, true);
+        }
+        finally
+        {
+            ReleaseComObject(shortcut);
+        }
     }
 
     /// <summary>
@@ -47,28 +54,35 @@ public static class ShellLinkInterop
         ReadShortcut(string lnkPath)
     {
         var shortcut = (IShellLinkW)new CShellLink();
-        var persist = (IPersistFile)shortcut;
-        persist.Load(lnkPath, 0);
+        try
+        {
+            var persist = (IPersistFile)shortcut;
+            persist.Load(lnkPath, 0);
 
-        var pathBuf = new StringBuilder(MAX_PATH);
-        shortcut.GetPath(pathBuf, pathBuf.Capacity, IntPtr.Zero, 0);
+            var pathBuf = new StringBuilder(MAX_PATH);
+            shortcut.GetPath(pathBuf, pathBuf.Capacity, IntPtr.Zero, 0);
 
-        var argsBuf = new StringBuilder(MAX_PATH);
-        shortcut.GetArguments(argsBuf, argsBuf.Capacity);
+            var argsBuf = new StringBuilder(MAX_PATH);
+            shortcut.GetArguments(argsBuf, argsBuf.Capacity);
 
-        var dirBuf = new StringBuilder(MAX_PATH);
-        shortcut.GetWorkingDirectory(dirBuf, dirBuf.Capacity);
+            var dirBuf = new StringBuilder(MAX_PATH);
+            shortcut.GetWorkingDirectory(dirBuf, dirBuf.Capacity);
 
-        var iconBuf = new StringBuilder(MAX_PATH);
-        int iconIndex = 0;
-        shortcut.GetIconLocation(iconBuf, iconBuf.Capacity, out iconIndex);
+            var iconBuf = new StringBuilder(MAX_PATH);
+            int iconIndex = 0;
+            shortcut.GetIconLocation(iconBuf, iconBuf.Capacity, out iconIndex);
 
-        return (
-            pathBuf.ToString(),
-            argsBuf.ToString(),
-            dirBuf.ToString(),
-            iconBuf.ToString(),
-            iconIndex);
+            return (
+                pathBuf.ToString(),
+                argsBuf.ToString(),
+                dirBuf.ToString(),
+                iconBuf.ToString(),
+                iconIndex);
+        }
+        finally
+        {
+            ReleaseComObject(shortcut);
+        }
     }
 
     private const int MAX_PATH = 260;
@@ -84,10 +98,11 @@ public static class ShellLinkInterop
     {
         if (hwnd == IntPtr.Zero || string.IsNullOrEmpty(appUserModelId)) return;
 
+        IPropertyStore? store = null;
         try
         {
             var iid = typeof(IPropertyStore).GUID;
-            if (SHGetPropertyStoreForWindow(hwnd, ref iid, out var store) < 0 || store is null)
+            if (SHGetPropertyStoreForWindow(hwnd, ref iid, out store) < 0 || store is null)
                 return;
 
             var key = PropertyKey.AppUserModelId;
@@ -98,6 +113,10 @@ public static class ShellLinkInterop
         catch
         {
             // Non-fatal: the window just keeps the process-default AUMID.
+        }
+        finally
+        {
+            if (store is not null) ReleaseComObject(store);
         }
     }
 
@@ -115,9 +134,11 @@ public static class ShellLinkInterop
     /// </summary>
     public static string? TryReadTargetUrl(string lnkPath)
     {
+        IShellLinkW? shortcut = null;
+        var pv = default(PropVariantStruct);
         try
         {
-            var shortcut = (IShellLinkW)new CShellLink();
+            shortcut = (IShellLinkW)new CShellLink();
             var persist = (IPersistFile)shortcut;
             persist.Load(lnkPath, 0);
 
@@ -127,7 +148,7 @@ public static class ShellLinkInterop
                 fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
                 pid = 2 // PKEY_Link_TargetUrl
             };
-            propertyStore.GetValue(ref key, out var pv);
+            propertyStore.GetValue(ref key, out pv);
 
             if (pv.vt != (ushort)VarEnum.VT_LPWSTR || pv.unionmember == IntPtr.Zero)
                 return null;
@@ -138,7 +159,30 @@ public static class ShellLinkInterop
         {
             return null;
         }
+        finally
+        {
+            // The PROPVARIANT string is CoTaskMem-owned: it must be cleared
+            // explicitly or every URL-.lnk scan leaks it until exit.
+            PropVariantClear(ref pv);
+            if (shortcut is not null) ReleaseComObject(shortcut);
+        }
     }
+
+    private static void ReleaseComObject(object comObject)
+    {
+        try
+        {
+            if (Marshal.IsComObject(comObject))
+                Marshal.FinalReleaseComObject(comObject);
+        }
+        catch
+        {
+            // Best effort: a disconnected RCW releases via the GC/finalizer.
+        }
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PropVariantStruct pv);
 
     #region COM Interfaces
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using GroupTasker.Domain.Entities;
 
 namespace GroupTasker.UnitTests.Domain;
@@ -118,5 +119,40 @@ public class GroupTests
 
         group.MarkIconCacheClean();
         Assert.False(group.IconCacheDirty);
+    }
+
+    [Fact]
+    public void NameSetter_RejectsTooLong()
+    {
+        Assert.Throws<ArgumentException>(() => new Group { Name = new string('a', Group.MaxNameLength + 1) });
+    }
+
+    [Fact]
+    public void NameSetter_RejectsTrailingBackslash()
+    {
+        // "Foo\" would escape the closing quote of the .lnk argument.
+        Assert.Throws<ArgumentException>(() => new Group { Name = "Foo\\" });
+    }
+
+    [Fact]
+    public void ReplaceShortcuts_SelfReference_PreservesShortcuts()
+    {
+        var group = new Group { Name = "Tools" };
+        group.AddShortcut(new Shortcut { SourcePath = "a.exe" });
+        group.AddShortcut(new Shortcut { SourcePath = "b.exe" });
+
+        group.ReplaceShortcuts(group.Shortcuts);
+
+        Assert.Equal(2, group.Shortcuts.Count);
+        Assert.Equal("a.exe", group.Shortcuts[0].SourcePath);
+    }
+
+    [Fact]
+    public void Shortcuts_NullInJson_CoalescesToEmpty()
+    {
+        var group = JsonSerializer.Deserialize<Group>("{\"Name\":\"X\",\"Shortcuts\":null}");
+        Assert.NotNull(group);
+        Assert.NotNull(group!.Shortcuts);
+        Assert.Empty(group.Shortcuts);
     }
 }

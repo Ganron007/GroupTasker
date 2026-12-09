@@ -60,6 +60,19 @@ public class HotkeyBindingTests
     }
 
     [Fact]
+    public void VkHexForm_RoundTrips()
+    {
+        // Codes outside the name dictionary (OEM punctuation etc.) emit
+        // "VkXX" from ToString and must parse back.
+        var binding = new HotkeyBinding(HotkeyModifiers.Control | HotkeyModifiers.Alt, 0xBC);
+        Assert.Equal("Ctrl+Alt+VkBC", binding.ToString());
+        Assert.True(HotkeyBinding.TryParse("Ctrl+Alt+VkBC", out var parsed));
+        Assert.Equal(binding, parsed);
+        Assert.True(binding == parsed);
+        Assert.False(binding != parsed);
+    }
+
+    [Fact]
     public void TryParse_Null_ReturnsFalse()
     {
         Assert.False(HotkeyBinding.TryParse(null, out var binding));

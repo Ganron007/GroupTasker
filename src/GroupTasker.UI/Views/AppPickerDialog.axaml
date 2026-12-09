@@ -50,7 +50,8 @@
                      SelectionMode="Multiple, Toggle"
                      Background="Transparent"
                      BorderThickness="0"
-                     DoubleTapped="OnAppDoubleTapped">
+                     DoubleTapped="OnAppDoubleTapped"
+                     PointerPressed="OnListPointerPressed">
                 <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="vm:DiscoveredAppViewModel">
                         <Grid ColumnDefinitions="Auto,*,Auto" Margin="6,4">
@@ -80,7 +81,8 @@
                         <Separator />
                         <MenuItem Header="Close app"
                                   Command="{Binding CloseAppCommand}"
-                                  CommandParameter="{Binding SelectedApp}" />
+                                  CommandParameter="{Binding SelectedApp}"
+                                  IsEnabled="{Binding SelectedApp.IsCloseable}" />
                     </ContextMenu>
                 </ListBox.ContextMenu>
             </ListBox>

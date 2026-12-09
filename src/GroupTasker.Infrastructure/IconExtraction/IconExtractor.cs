@@ -15,15 +15,22 @@ public sealed class IconExtractor
 {
     private readonly ConcurrentDictionary<string, string> _packageDirCache = new();
 
-    public Bitmap ExtractIcon(string sourcePath)
+    public Bitmap ExtractIcon(string sourcePath) => ExtractIcon(sourcePath, depth: 0);
+
+    private Bitmap ExtractIcon(string sourcePath, int depth)
     {
+        // A .lnk whose IconLocation points at itself (or a cycle of .lnks)
+        // would otherwise recurse here until an uncatchable
+        // StackOverflowException kills the tray process.
+        if (depth > 4) return SafeExtract(sourcePath);
+
         try
         {
             var ext = Path.GetExtension(sourcePath).ToLowerInvariant();
 
             return ext switch
             {
-                ".lnk" => ExtractFromLink(sourcePath),
+                ".lnk" => ExtractFromLink(sourcePath, depth),
                 ".exe" => ExtractFromExe(sourcePath),
                 ".ico" => ExtractFromIco(sourcePath),
                 ".url" => ExtractFromUrl(sourcePath),
@@ -54,7 +61,7 @@ public sealed class IconExtractor
         }
     }
 
-    private Bitmap ExtractFromLink(string filePath)
+    private Bitmap ExtractFromLink(string filePath, int depth = 0)
     {
         try
         {
@@ -70,7 +77,7 @@ public sealed class IconExtractor
                 var iconPath = commaIdx > 0 ? iconLocation[..commaIdx] : iconLocation;
                 if (File.Exists(iconPath))
                 {
-                    return ExtractIcon(iconPath);
+                    return ExtractIcon(iconPath, depth + 1);
                 }
             }
 
@@ -193,7 +200,8 @@ public sealed class IconExtractor
             {
                 var logoPath = files[^1].FullName;
                 using var ms = new MemoryStream(File.ReadAllBytes(logoPath));
-                return IconFactory.ResizeImage(new Bitmap(ms), 64, 64);
+                using var srcBitmap = new Bitmap(ms);
+                return IconFactory.ResizeImage(srcBitmap, 64, 64);
             }
 
             return SafeExtract(appId);
@@ -248,27 +256,41 @@ public sealed class IconExtractor
         catch { return new Bitmap(64, 64); }
     }
 
-    private string FindPackageFolder(string subAppName) =>
-        _packageDirCache.GetOrAdd(subAppName, key =>
+    private string FindPackageFolder(string subAppName)
+    {
+        // Don't cache failures or stale paths for the process lifetime:
+        // a transient permissions error (or an app update deleting the old
+        // package folder) previously poisoned the cache permanently in the
+        // long-lived tray process.
+        if (_packageDirCache.TryGetValue(subAppName, out var cached) && Directory.Exists(cached))
+            return cached;
+
+        var computed = ComputePackageFolder(subAppName);
+        if (!string.IsNullOrEmpty(computed))
+            _packageDirCache[subAppName] = computed;
+        return computed;
+    }
+
+    private static string ComputePackageFolder(string key)
+    {
+        try
         {
-            try
-            {
-                var winApps = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+            var winApps = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
 
-                if (!Directory.Exists(winApps)) return "";
+            if (!Directory.Exists(winApps)) return "";
 
-                var dir = new DirectoryInfo(winApps);
-                var match = dir.GetDirectories($"{key}_*", SearchOption.TopDirectoryOnly)
-                    .FirstOrDefault();
+            var dir = new DirectoryInfo(winApps);
+            var match = dir.GetDirectories($"{key}_*", SearchOption.TopDirectoryOnly)
+                .FirstOrDefault();
 
-                return match?.FullName ?? "";
-            }
-            catch
-            {
-                return "";
-            }
-        });
+            return match?.FullName ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
 
     private static FileInfo[]? FindLogoFiles(DirectoryInfo dir, string pattern)
     {

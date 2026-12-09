@@ -18,18 +18,21 @@ public static class StartupService
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
-            if (key is null) return false;
-
             if (enable)
             {
                 var exePath = Environment.ProcessPath;
                 if (exePath is null) return false;
+                // CreateSubKey (not OpenSubKey): the Run key may not exist
+                // on a stripped-down profile, and OpenSubKey then fails.
+                using var key = Registry.CurrentUser.CreateSubKey(RunKey, writable: true);
+                if (key is null) return false;
                 key.SetValue(AppName, $"\"{exePath}\" --tray", RegistryValueKind.String);
             }
             else
             {
-                key.DeleteValue(AppName, throwOnMissingValue: false);
+                // Missing key/value already means "disabled" = success.
+                using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+                key?.DeleteValue(AppName, throwOnMissingValue: false);
             }
             return true;
         }

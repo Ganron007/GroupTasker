@@ -82,6 +82,11 @@ public sealed class HotkeyBinding : IEquatable<HotkeyBinding>
 
     public override bool Equals(object? obj) => Equals(obj as HotkeyBinding);
     public override int GetHashCode() => HashCode.Combine((int)Modifiers, Key);
+
+    public static bool operator ==(HotkeyBinding? left, HotkeyBinding? right) =>
+        left is null ? right is null : left.Equals(right);
+
+    public static bool operator !=(HotkeyBinding? left, HotkeyBinding? right) => !(left == right);
 }
 
 /// <summary>
@@ -139,5 +144,23 @@ internal static class VirtualKeyName
     public static string GetName(int vkCode) =>
         _byName.FirstOrDefault(kv => kv.Value == vkCode).Key ?? $"Vk{vkCode:X2}";
 
-    public static bool TryGetCode(string name, out int code) => _byName.TryGetValue(name, out code);
+    public static bool TryGetCode(string name, out int code)
+    {
+        if (_byName.TryGetValue(name, out code)) return true;
+
+        // GetName falls back to "VkXX" hex for codes outside the dictionary
+        // (numpad, OEM punctuation, ...). Parse that form back so every
+        // ToString() round-trips through TryParse.
+        if (name.Length > 2
+            && name.StartsWith("Vk", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(name.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out var vk)
+            && vk is > 0 and <= 0xFF) // real virtual-key codes are one byte
+        {
+            code = vk;
+            return true;
+        }
+
+        code = 0;
+        return false;
+    }
 }

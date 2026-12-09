@@ -88,7 +88,7 @@ public sealed class WindowsShortcutService : IShortcutService
                         shortcut.WorkingDirectory = sourcePath;
                         shortcut.DisplayName = new DirectoryInfo(sourcePath).Name;
                     }
-                    else if (sourcePath.Contains('!'))
+                    else if (LooksLikeAumi(sourcePath))
                     {
                         // AUMI — possibly pasted from Explorer as "shell:AppsFolder\<AUMI>".
                         var id = StripShellAppsPrefix(sourcePath);
@@ -125,6 +125,23 @@ public sealed class WindowsShortcutService : IShortcutService
     /// Strip a <c>shell:AppsFolder\</c> prefix from an AUMI pasted out of
     /// Explorer, leaving just <c>Publisher.App!AppId</c>.
     /// </summary>
+    /// <summary>
+    /// An AUMI is <c>PackageFamily!AppId</c> with no directory separators.
+    /// A bare <c>Contains('!')</c> test misclassifies real paths such as
+    /// <c>C:\Games!\tool</c> ('!' is legal in NTFS names) as Store apps,
+    /// which then launch via <c>explorer shell:appsFolder\…</c> and fail.
+    /// </summary>
+    private static bool LooksLikeAumi(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+        if (File.Exists(value) || Directory.Exists(value)) return false;
+
+        var id = StripShellAppsPrefix(value);
+        return id.Contains('!')
+            && !Path.IsPathRooted(id)
+            && id.IndexOfAny(new[] { '\\', '/' }) < 0;
+    }
+
     private static string StripShellAppsPrefix(string value)
     {
         var id = value;
@@ -185,6 +202,18 @@ public sealed class WindowsShortcutService : IShortcutService
                 return shortcut;
             }
 
+            if (LooksLikeAumi(target))
+            {
+                // Store-app .lnk: GetPath returns the bare AUMI. Check before
+                // GetFullPath turns it into a fake path under the process CWD,
+                // and require AUMI shape so a real "C:\Games!\tool" target
+                // is not misclassified.
+                shortcut.Type = DomainShortcutType.StoreApp;
+                shortcut.TargetPath = StripShellAppsPrefix(target);
+                shortcut.DisplayName = Path.GetFileNameWithoutExtension(lnkPath);
+                return shortcut;
+            }
+
             var resolvedPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target));
             shortcut.TargetPath = resolvedPath;
 
@@ -192,11 +221,6 @@ public sealed class WindowsShortcutService : IShortcutService
             {
                 shortcut.Type = DomainShortcutType.Application;
                 shortcut.DisplayName = Path.GetFileNameWithoutExtension(resolvedPath);
-            }
-            else if (resolvedPath.Contains('!'))
-            {
-                shortcut.Type = DomainShortcutType.StoreApp;
-                shortcut.DisplayName = Path.GetFileNameWithoutExtension(lnkPath);
             }
             else
             {
@@ -224,20 +248,39 @@ public sealed class WindowsShortcutService : IShortcutService
         {
             case DomainShortcutType.Application:
             case DomainShortcutType.Link:
-                Process.Start(new ProcessStartInfo(target)
+            {
+                var psi = new ProcessStartInfo(target) { UseShellExecute = true };
+
+                // When the target is the .lnk itself (empty/URI target case in
+                // ResolveLink), Windows applies the link's stored arguments —
+                // forwarding shortcut.Arguments would apply them twice.
+                var launchingLinkItself =
+                    target.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(target, shortcut.SourcePath, StringComparison.OrdinalIgnoreCase);
+                psi.Arguments = launchingLinkItself ? "" : shortcut.Arguments ?? "";
+
+                // Only pass a working directory that exists. The fallback
+                // Path.GetDirectoryName(target) turns a protocol URI target
+                // (steam://rungameid/730) into the bogus "steam:\rungameid".
+                var workDir = shortcut.WorkingDirectory;
+                if (string.IsNullOrEmpty(workDir))
                 {
-                    Arguments = shortcut.Arguments ?? "",
-                    WorkingDirectory = shortcut.WorkingDirectory ?? Path.GetDirectoryName(target) ?? "",
-                    UseShellExecute = true
-                });
+                    var dir = target is null ? null : Path.GetDirectoryName(target);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) workDir = dir;
+                }
+                if (!string.IsNullOrEmpty(workDir) && Directory.Exists(workDir))
+                    psi.WorkingDirectory = workDir;
+
+                using var _ = Process.Start(psi);
                 break;
+            }
 
             case DomainShortcutType.Folder:
-                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{target}\"") { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo("explorer.exe", $"\"{target}\"") { UseShellExecute = true })) { }
                 break;
 
             case DomainShortcutType.StoreApp:
-                Process.Start(new ProcessStartInfo("explorer.exe", $"shell:appsFolder\\{target}") { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo("explorer.exe", $"shell:appsFolder\\{target}") { UseShellExecute = true })) { }
                 break;
 
             case DomainShortcutType.LiveApplication:
@@ -245,7 +288,7 @@ public sealed class WindowsShortcutService : IShortcutService
                 break;
 
             default:
-                Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo(target) { UseShellExecute = true })) { }
                 break;
         }
     }
@@ -298,7 +341,10 @@ public sealed class WindowsShortcutService : IShortcutService
     public string CreateGroupLauncherLink(DomainGroup group, string iconPath)
     {
         Directory.CreateDirectory(_paths.ShortcutFolder);
-        var linkPath = Path.Combine(_paths.ShortcutFolder, $"{FileNameSanitizer.Sanitize(group.Name)}.lnk");
+        // Include the group Id: names that differ only by invalid characters
+        // (e.g. "A:B" vs "AB") sanitize identically and would otherwise
+        // overwrite each other's pinned .lnk.
+        var linkPath = Path.Combine(_paths.ShortcutFolder, $"{FileNameSanitizer.Sanitize(group.Name)}.{group.Id:N}.lnk");
 
         // If the user set a custom icon, use it instead of the auto-generated composite.
         var effectiveIcon = !string.IsNullOrEmpty(group.CustomIconPath) && File.Exists(group.CustomIconPath)
@@ -312,7 +358,11 @@ public sealed class WindowsShortcutService : IShortcutService
             workingDirectory: Path.GetDirectoryName(_exePath) ?? "",
             iconLocation: effectiveIcon,
             savePath: linkPath,
-            arguments: $"\"{group.Name}\"");
+            // Pass the stable group Id, not the name: renaming a group (or
+            // two groups sharing a name) previously broke/duplicated its
+            // pin, because the receiver looked the group up by name.
+            // Receivers fall back to name lookup for legacy pins.
+            arguments: $"\"{group.Id:N}\"");
 
         return linkPath;
     }

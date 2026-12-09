@@ -54,12 +54,21 @@ public sealed class LauncherSettingsService
                 Directory.CreateDirectory(dir);
 
             // Atomic write so a crash mid-save can't corrupt launcher.json.
+            // Unique tmp name: the per-instance lock cannot stop two
+            // processes (tray + editor) interleaving on a fixed ".tmp".
             lock (_writeLock)
             {
-                var tmp = _filePath + ".tmp";
-                var json = JsonSerializer.Serialize(settings, JsonOptions);
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, _filePath, overwrite: true);
+                var tmp = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    var json = JsonSerializer.Serialize(settings, JsonOptions);
+                    File.WriteAllText(tmp, json);
+                    File.Move(tmp, _filePath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best effort */ }
+                }
             }
         }
         catch (Exception ex)

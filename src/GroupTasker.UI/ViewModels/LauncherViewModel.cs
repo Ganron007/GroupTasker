@@ -21,8 +21,13 @@ public partial class LauncherViewModel : ViewModelBase
     private readonly IShortcutService _shortcutService;
     private readonly IShellGateway _shell;
     private readonly string _groupName;
+    private readonly Action? _openConfigurator;
     private Group? _loadedGroup;
     private List<LauncherShortcutViewModel> _allShortcuts = [];
+
+    /// <summary>Raised by <see cref="Close"/> so the host (App) closes this VM's own
+    /// flyout window instead of whatever happens to be Desktop.MainWindow.</summary>
+    public event EventHandler? CloseRequested;
 
     [ObservableProperty] private string _title = "Loading\u2026";
     [ObservableProperty] private ObservableCollection<LauncherShortcutViewModel> _shortcuts = [];
@@ -43,12 +48,14 @@ public partial class LauncherViewModel : ViewModelBase
         string groupName,
         GroupService groupService,
         IShortcutService shortcutService,
-        IShellGateway shell)
+        IShellGateway shell,
+        Action? openConfigurator = null)
     {
         _groupName = groupName;
         _groupService = groupService;
         _shortcutService = shortcutService;
         _shell = shell;
+        _openConfigurator = openConfigurator;
         _ = LoadAsync();
     }
 
@@ -59,17 +66,23 @@ public partial class LauncherViewModel : ViewModelBase
         {
             Title = _groupName;
             var groups = await _groupService.GetAllGroupsAsync();
-            var group = groups.FirstOrDefault(g =>
-                g.Name.Equals(_groupName, StringComparison.OrdinalIgnoreCase));
+            // New pins pass the group Id; legacy pins pass the name.
+            var group = Guid.TryParse(_groupName, out var requestedId)
+                ? groups.FirstOrDefault(g => g.Id == requestedId)
+                : groups.FirstOrDefault(g =>
+                    g.Name.Equals(_groupName, StringComparison.OrdinalIgnoreCase));
 
             if (group is null)
             {
                 IsEmpty = true;
-                Title = $"{_groupName} (not found)";
+                Title = Guid.TryParse(_groupName, out _)
+                    ? "Unknown group (not found)"
+                    : $"{_groupName} (not found)";
                 return;
             }
 
             _loadedGroup = group;
+            Title = group.Name;
             ShowSearchBox = group.ShowSearchBox;
             try
             {
@@ -142,8 +155,17 @@ public partial class LauncherViewModel : ViewModelBase
         return true;
     }
 
+    // Tokenize on separators as well as spaces so a path segment
+    // ("...\Steam\steam.exe") or hyphenated name ("Counter-Strike") can
+    // match mid-token: filtering "steam"/"strike" must find them, not
+    // just strings starting with the letter. Raw space-tokens are also
+    // checked so a hyphenated filter word still prefix-matches.
+    private static readonly char[] WordSeparators = { ' ', '-', '_', '/', '\\', '.', '(', ')', '[', ']', ':' };
+
     private static bool HasWordWithPrefix(string text, string prefix) =>
-        text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        text.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries)
+            .Any(word => word.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        || text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Any(word => word.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     [RelayCommand]
@@ -152,6 +174,14 @@ public partial class LauncherViewModel : ViewModelBase
     [RelayCommand]
     private void Close()
     {
+        if (CloseRequested is not null)
+        {
+            CloseRequested.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        // Fallback (no host subscribed): close MainWindow, which App keeps
+        // pointed at the most recently shown flyout.
         if (Avalonia.Application.Current?.ApplicationLifetime
             is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
         {
@@ -162,9 +192,18 @@ public partial class LauncherViewModel : ViewModelBase
     [RelayCommand]
     private void OpenConfigurator()
     {
+        if (_openConfigurator is not null)
+        {
+            // In-process: reuses the warm tray/configurator window instead
+            // of spawning a second process with its own tray icon/hotkey.
+            _openConfigurator();
+            Close();
+            return;
+        }
+
         var exePath = Environment.ProcessPath;
         if (exePath is not null)
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath) { UseShellExecute = true });
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath, "--no-tray") { UseShellExecute = true });
         Close();
     }
 
@@ -189,6 +228,8 @@ public partial class LauncherViewModel : ViewModelBase
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"Reorder save failed: {ex.Message}");
+            // Roll the visual order back to the persisted one.
+            ApplyFilter();
         }
     }
 
@@ -209,14 +250,8 @@ public partial class LauncherViewModel : ViewModelBase
     private void EditShortcut(LauncherShortcutViewModel? shortcut)
     {
         if (shortcut is null) return;
-        // Open the configurator (this same exe with no args). The configurator will
-        // load the group; the user can then edit the shortcut from there.
-        var exePath = Environment.ProcessPath;
-        if (exePath is not null)
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath) { UseShellExecute = true });
-            Close();
-        }
+        // Show the configurator in this process (see OpenConfigurator).
+        OpenConfigurator();
     }
 
     [RelayCommand]

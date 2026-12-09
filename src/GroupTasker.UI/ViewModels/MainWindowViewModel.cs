@@ -51,9 +51,19 @@ public partial class MainWindowViewModel : ViewModelBase
     [RelayCommand]
     private async Task LoadGroups()
     {
-        var all = await _groupService.GetAllGroupsAsync();
-        Groups = new ObservableCollection<GroupCardViewModel>(
-            all.Select(g => new GroupCardViewModel(g, _groupService)));
+        try
+        {
+            var all = await _groupService.GetAllGroupsAsync();
+            Groups = new ObservableCollection<GroupCardViewModel>(
+                all.Select(g => new GroupCardViewModel(g, _groupService)));
+        }
+        catch (Exception ex)
+        {
+            // Called from async-void Loaded handlers: never crash the app
+            // (or leave a blank window) because one directory scan failed.
+            _logger.Error(ex, "Failed to load groups");
+            Groups = [];
+        }
     }
 
     [RelayCommand]
@@ -146,7 +156,7 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Export failed: {ex.Message}");
+            _logger.Error(ex, "Export failed");
         }
     }
 
@@ -178,7 +188,10 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Import failed: {ex.Message}");
+            // Validation failures land here with an actionable message;
+            // at minimum they are now in the persistent log, not Debug-only.
+            _logger.Error(ex, "Import failed");
+            await LoadGroups();
         }
     }
 

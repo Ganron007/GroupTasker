@@ -36,12 +36,21 @@ public sealed class Group
     /// </summary>
     public bool ShowSearchBox { get; set; }
 
+    private List<Shortcut> _shortcuts = [];
+
     /// <summary>
     /// Shortcuts belonging to this group. Round-trips via <see cref="JsonIncludeAttribute"/>
     /// so the deserializer can populate the collection on init-only entities.
+    /// The setter coalesces a JSON null to an empty list and drops null
+    /// elements, so a malformed file/import can never leave a poisoned
+    /// group whose every later load throws NullReferenceException.
     /// </summary>
     [JsonInclude]
-    public List<Shortcut> Shortcuts { get; private set; } = [];
+    public List<Shortcut> Shortcuts
+    {
+        get => _shortcuts;
+        private set => _shortcuts = value?.Where(s => s is not null).ToList() ?? [];
+    }
 
     public DateTime CreatedAt { get; init; } = DateTime.UtcNow;
     public DateTime ModifiedAt { get; set; } = DateTime.UtcNow;
@@ -92,12 +101,18 @@ public sealed class Group
     public void ReplaceShortcuts(IEnumerable<Shortcut> shortcuts)
     {
         ArgumentNullException.ThrowIfNull(shortcuts);
+        // Materialize first: enumerating the live list (self-reference),
+        // a throwing enumerable, or null elements must not leave a
+        // partially replaced collection behind.
+        var materialized = shortcuts.ToList();
+        if (materialized.Any(s => s is null))
+            throw new ArgumentException("Shortcuts cannot contain null entries.", nameof(shortcuts));
+
         Shortcuts.Clear();
-        var i = 0;
-        foreach (var s in shortcuts)
+        for (var i = 0; i < materialized.Count; i++)
         {
-            s.SortOrder = i++;
-            Shortcuts.Add(s);
+            materialized[i].SortOrder = i;
+            Shortcuts.Add(materialized[i]);
         }
         MarkModified();
     }
@@ -110,12 +125,22 @@ public sealed class Group
         IconCacheDirty = true;
     }
 
+    /// <summary>Maximum group name length. The name becomes a file-name component
+    /// (plus ".{Id}.lnk" suffix), so it must stay well under NTFS's 255-char limit.</summary>
+    public const int MaxNameLength = 100;
+
     private static string ValidateName(string value)
     {
         ArgumentNullException.ThrowIfNull(value);
         var trimmed = value.Trim();
         if (trimmed.Length == 0)
             throw new ArgumentException("Group name cannot be empty.", nameof(value));
+        if (trimmed.Length > MaxNameLength)
+            throw new ArgumentException($"Group name cannot exceed {MaxNameLength} characters.", nameof(value));
+        // A trailing backslash escapes the closing quote of the .lnk
+        // argument ("Foo\") under Windows command-line parsing.
+        if (trimmed.EndsWith('\\') || trimmed.EndsWith('/'))
+            throw new ArgumentException("Group name cannot end with a path separator.", nameof(value));
 
         foreach (var c in trimmed)
         {

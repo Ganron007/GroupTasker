@@ -76,11 +76,26 @@ public sealed class GroupService
         var group = await _repository.GetByIdAsync(id, ct)
             ?? throw new InvalidOperationException($"Group {id} not found.");
 
-        var groupPath = _paths.GetGroupPath(group.Id);
-        if (Directory.Exists(groupPath))
-            Directory.Delete(groupPath, recursive: true);
+        // The repository owns the group folder (and its per-group write
+        // lock); deleting it here first bypassed that lock and made the
+        // repository result meaningless.
+        var deleted = await _repository.DeleteAsync(id, ct);
+        if (!deleted)
+            _logger.Error("Repository reported group {GroupId} ({GroupName}) was not deleted", group.Id, group.Name);
 
-        await _repository.DeleteAsync(id, ct);
+        // Best-effort: remove the pinned launcher link so it does not
+        // linger pointing at a deleted group ("(not found)" flyouts).
+        try
+        {
+            var linkPath = Path.Combine(_paths.ShortcutFolder,
+                $"{Domain.FileNameSanitizer.Sanitize(group.Name)}.{group.Id:N}.lnk");
+            if (File.Exists(linkPath)) File.Delete(linkPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to delete launcher link for group {GroupId}", group.Id);
+        }
+
         _logger.Information("Deleted group {GroupId} ({GroupName})", group.Id, group.Name);
     }
 
@@ -89,11 +104,15 @@ public sealed class GroupService
         var group = await _repository.GetByIdAsync(groupId, ct)
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+
         var resolved = _shortcutService.Resolve(sourcePath);
         group.AddShortcut(resolved);
 
-        var groupPath = _paths.GetGroupPath(group.Id);
-        resolved.IconPath = await _iconCache.GetIconPathAsync(resolved, groupPath, ct);
+        // Refresh icons (incl. the composite) before saving: the domain
+        // marks the cache dirty on add, but nothing rebuilt the composite,
+        // so the taskbar icon kept showing the pre-add artwork.
+        await BuildIconsIfDirtyAsync(group, ct);
 
         await _repository.SaveAsync(group, ct);
         _logger.Information("Added shortcut {SourcePath} to group {GroupId} ({GroupName})", resolved.SourcePath, group.Id, group.Name);
@@ -105,7 +124,10 @@ public sealed class GroupService
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
         if (group.RemoveShortcut(shortcutId))
+        {
+            await BuildIconsIfDirtyAsync(group, ct);
             await _repository.SaveAsync(group, ct);
+        }
     }
 
     public async Task ReorderShortcutAsync(Guid groupId, Guid shortcutId, int newIndex, CancellationToken ct = default)
@@ -114,6 +136,7 @@ public sealed class GroupService
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
         group.ReorderShortcut(shortcutId, newIndex);
+        await BuildIconsIfDirtyAsync(group, ct);
         await _repository.SaveAsync(group, ct);
     }
 
@@ -149,26 +172,40 @@ public sealed class GroupService
         var group = await _repository.GetByIdAsync(groupId, ct)
             ?? throw new InvalidOperationException($"Group {groupId} not found.");
 
+        string? launcherLinkPath = null;
         try
         {
             await BuildIconsIfDirtyAsync(group, ct);
             await _repository.SaveAsync(group, ct);
 
-            var launcherLinkPath = _shortcutService.CreateGroupLauncherLink(group, group.IconPath!);
+            launcherLinkPath = _shortcutService.CreateGroupLauncherLink(group, group.IconPath!);
             var pinned = _shortcutService.PinToTaskbar(group, launcherLinkPath);
 
-            var shortcutDir = Path.GetDirectoryName(launcherLinkPath);
-            if (shortcutDir is not null)
-                _shell.RevealInFileManager(shortcutDir);
+            // Revealing the folder is cosmetic: its failure must not turn a
+            // successful pin into a reported failure (and lose the path).
+            try
+            {
+                var shortcutDir = Path.GetDirectoryName(launcherLinkPath);
+                if (shortcutDir is not null)
+                    _shell.RevealInFileManager(shortcutDir);
+            }
+            catch (Exception revealEx)
+            {
+                _logger.Error(revealEx, "Pinned group {GroupId} but failed to reveal the shortcut folder", group.Id);
+            }
 
             var outcome = pinned ? PinOutcome.Pinned : PinOutcome.ShortcutCreatedManualPinRequired;
             _logger.Information("Pinned group {GroupId} ({GroupName}): {Outcome}", group.Id, group.Name, outcome);
             return new PinResult(outcome, launcherLinkPath);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to pin group {GroupId} ({GroupName}) to taskbar", group.Id, group.Name);
-            return new PinResult(PinOutcome.Failed, string.Empty, ex.Message);
+            return new PinResult(PinOutcome.Failed, launcherLinkPath ?? string.Empty, ex.Message);
         }
     }
 
@@ -176,52 +213,137 @@ public sealed class GroupService
     {
         var groupPath = _paths.GetGroupPath(group.Id);
 
-        // Per-shortcut icons. Always run the extraction pipeline so a stale
-        // 244-byte fallback PNG (left behind by an earlier broken build)
-        // gets replaced with a real icon. GetIconPathAsync itself caches
-        // and short-circuits when a real icon PNG already exists.
+        // Per-shortcut icons. Always run the extraction pipeline:
+        // GetIconPathAsync re-extracts from the source and rewrites the
+        // cache only when the bytes changed, so an exe that was updated or
+        // recoloured since the cache was written is picked up here.
+        // Fingerprint the cached files first so a changed per-shortcut
+        // icon forces a composite rebuild even when IconCacheDirty is
+        // false (the reported "taskbar icon never changes colour" bug).
+        var before = new Dictionary<Guid, byte[]?>();
+        foreach (var shortcut in group.Shortcuts)
+            before[shortcut.Id] = ReadFileBytesOrNull(shortcut.IconPath);
+
         foreach (var shortcut in group.Shortcuts)
         {
             shortcut.IconPath = await _iconCache.GetIconPathAsync(shortcut, groupPath, ct);
         }
 
-        if (!group.IconCacheDirty && group.IconPath is not null && File.Exists(group.IconPath))
+        var iconsChanged = group.Shortcuts.Any(s =>
+            !BytesEqual(before[s.Id], ReadFileBytesOrNull(s.IconPath)));
+
+        if (!group.IconCacheDirty && !iconsChanged && group.IconPath is not null && File.Exists(group.IconPath))
             return;
 
         group.IconPath = await _iconCache.BuildGroupIconAsync(group, groupPath, ct);
         group.MarkIconCacheClean();
     }
 
+    private static byte[]? ReadFileBytesOrNull(string? path)
+    {
+        try { return path is not null && File.Exists(path) ? File.ReadAllBytes(path) : null; }
+        catch { return null; }
+    }
+
+    private static bool BytesEqual(byte[]? a, byte[]? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        return a.AsSpan().SequenceEqual(b);
+    }
+
     /// <summary>Export all groups to a single JSON file at the given path.</summary>
     public async Task ExportGroupsAsync(string filePath, CancellationToken ct = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
         var groups = await _repository.GetAllAsync(ct);
         var json = System.Text.Json.JsonSerializer.Serialize(groups, new System.Text.Json.JsonSerializerOptions
         {
             WriteIndented = true,
             Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
         });
-        await File.WriteAllTextAsync(filePath, json, ct);
+
+        // Atomic: a cancelled/truncated write must not destroy a previous
+        // good backup at the same path.
+        var tmpPath = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tmpPath, json, ct);
+            File.Move(tmpPath, filePath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best effort */ }
+        }
+
         _logger.Information("Exported {Count} groups to {FilePath}", groups.Count, filePath);
     }
 
     /// <summary>Import groups from a JSON file. Overwrites existing groups with the same Id.</summary>
     public async Task<int> ImportGroupsAsync(string filePath, CancellationToken ct = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
         var json = await File.ReadAllTextAsync(filePath, ct);
         var groups = System.Text.Json.JsonSerializer.Deserialize<List<Group>>(json, new System.Text.Json.JsonSerializerOptions
         {
+            // Accept both PascalCase (export) and camelCase (repository
+            // files / hand-edited backups). Without this, camelCase input
+            // silently deserializes to default groups with no shortcuts
+            // and the corruption is persisted as a "successful" import.
+            PropertyNameCaseInsensitive = true,
             Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
         });
 
         if (groups is null) return 0;
 
+        // Validate (and renormalize) everything before the first save so a
+        // malformed backup fails loudly instead of persisting poisoned
+        // groups that crash every later load.
+        ValidateImportedGroups(groups);
+
         foreach (var group in groups)
         {
+            // Icons/IconPaths in the backup belong to the machine that
+            // exported them; force a rebuild against local targets.
+            group.IconCacheDirty = true;
+            await BuildIconsIfDirtyAsync(group, ct);
             await _repository.SaveAsync(group, ct);
         }
 
         _logger.Information("Imported {Count} groups from {FilePath}", groups.Count, filePath);
         return groups.Count;
+    }
+
+    private static void ValidateImportedGroups(List<Group> groups)
+    {
+        var seenGroupIds = new HashSet<Guid>();
+        for (var gi = 0; gi < groups.Count; gi++)
+        {
+            var group = groups[gi]
+                ?? throw new InvalidDataException($"Import failed: entry {gi + 1} is null.");
+
+            if (group.Id == Guid.Empty)
+                throw new InvalidDataException($"Import failed: group '{group.Name}' has an empty Id.");
+            if (!seenGroupIds.Add(group.Id))
+                throw new InvalidDataException($"Import failed: duplicate group Id {group.Id} ('{group.Name}').");
+
+            var seenShortcutIds = new HashSet<Guid>();
+            for (var si = 0; si < group.Shortcuts.Count; si++)
+            {
+                var shortcut = group.Shortcuts[si]
+                    ?? throw new InvalidDataException($"Import failed: group '{group.Name}' shortcut {si + 1} is null.");
+                if (shortcut.Id == Guid.Empty)
+                    throw new InvalidDataException($"Import failed: group '{group.Name}' shortcut {si + 1} has an empty Id.");
+                if (!seenShortcutIds.Add(shortcut.Id))
+                    throw new InvalidDataException($"Import failed: group '{group.Name}' has duplicate shortcut Id {shortcut.Id}.");
+                if (!Enum.IsDefined(shortcut.Type))
+                    throw new InvalidDataException($"Import failed: group '{group.Name}' shortcut '{shortcut.DisplayName}' has an undefined Type value {(int)shortcut.Type}.");
+                if (string.IsNullOrWhiteSpace(shortcut.SourcePath))
+                    throw new InvalidDataException($"Import failed: group '{group.Name}' shortcut '{shortcut.DisplayName}' has an empty SourcePath.");
+
+                shortcut.SortOrder = si;
+            }
+        }
     }
 }

@@ -45,12 +45,17 @@ public sealed class IconCacheService : IIconCacheService
         // folders cannot collide. The old name-based key silently aliased them.
         var iconPath = Path.Combine(iconsDir, $"{shortcut.Id:N}.png");
 
-        // Skip only if a *real* icon already exists. The fallback gray bitmap
-        // is exactly 244 bytes — anything smaller is treated as stale and
-        // re-extracted. This handles the case where an earlier build left a
-        // bad icon in the cache.
-        if (File.Exists(iconPath) && new FileInfo(iconPath).Length > FallbackSizeBytes)
-            return iconPath;
+        // The fallback gray bitmap is exactly 244 bytes; at or below the
+        // threshold there is no usable cached icon to preserve.
+        // NOTE: no early return on a >300-byte cache file. Size proves a
+        // real icon was once extracted, not that it is still current: the
+        // source exe may since have been updated/recolored (same path,
+        // same shortcut Id), and returning the cache sight-unseen meant
+        // taskbar/composite icons never changed colour. We always
+        // re-extract below and only rewrite the cache when bytes differ;
+        // the cache is kept solely to avoid clobbering a good icon with
+        // the grey fallback when the source is temporarily unavailable.
+        var hasUsableCache = File.Exists(iconPath) && new FileInfo(iconPath).Length > FallbackSizeBytes;
 
         // Resolve the source for icon extraction. LiveApplication shortcuts
         // store an AUMI or process name, not a file path.
@@ -62,18 +67,26 @@ public sealed class IconCacheService : IIconCacheService
             {
                 if (sourcePath is null || !File.Exists(sourcePath))
                 {
-                    SaveFallback(iconPath);
+                    if (!hasUsableCache) SaveFallback(iconPath);
                     return;
                 }
 
                 using var bitmap = _extractor.ExtractIcon(sourcePath);
                 using var resized = IconFactory.ResizeImage(bitmap, 64, 64);
-                SaveAtomic(resized, iconPath);
+                using var ms = new MemoryStream();
+                resized.Save(ms, ImageFormat.Png);
+                var newBytes = ms.ToArray();
+
+                // Write only on change: keeps mtimes stable when unchanged.
+                if (File.Exists(iconPath) && File.ReadAllBytes(iconPath).AsSpan().SequenceEqual(newBytes))
+                    return;
+
+                SaveAtomicBytes(newBytes, iconPath);
             }
             catch (Exception ex)
             {
                 _logger.Error(ex, "Failed to extract icon for shortcut {ShortcutId} from {SourcePath}", shortcut.Id, sourcePath);
-                SaveFallback(iconPath);
+                if (!hasUsableCache) SaveFallback(iconPath);
             }
         }, ct).ConfigureAwait(false);
 
@@ -241,8 +254,17 @@ public sealed class IconCacheService : IIconCacheService
 
     private static void SaveAtomic(Bitmap bmp, string finalPath)
     {
-        var tmp = finalPath + ".tmp";
-        bmp.Save(tmp, ImageFormat.Png);
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        SaveAtomicBytes(ms.ToArray(), finalPath);
+    }
+
+    private static void SaveAtomicBytes(byte[] bytes, string finalPath)
+    {
+        // Unique tmp name: concurrent extractions for the same shortcut
+        // must not share one .tmp path.
+        var tmp = finalPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllBytes(tmp, bytes);
         File.Move(tmp, finalPath, overwrite: true);
     }
 }

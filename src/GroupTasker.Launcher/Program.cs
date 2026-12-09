@@ -27,7 +27,11 @@ static class Program
             return;
         }
 
-        if (!IsDotNet9Installed())
+        // Self-contained publishes bundle their own runtime (coreclr.dll sits
+        // next to GroupTasker.App.exe), so they must launch on machines with
+        // no system-wide .NET 9 runtime. Only the framework-dependent build
+        // depends on an installed runtime.
+        if (!IsSelfContained(appDir) && !IsDotNet9Installed())
         {
             var result = MessageBox.Show(
                 "GroupTasker requires .NET 9 Runtime to run.\n\n" +
@@ -59,7 +63,7 @@ static class Program
             {
                 var quoted = new string[args.Length];
                 for (int i = 0; i < args.Length; i++)
-                    quoted[i] = "\"" + args[i].Replace("\"", "\"\"") + "\"";
+                    quoted[i] = QuoteArgument(args[i]);
                 psi.Arguments = string.Join(" ", quoted);
             }
 
@@ -73,6 +77,45 @@ static class Program
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
+    }
+
+    private static bool IsSelfContained(string appDir)
+    {
+        // The self-contained publish ships the full runtime beside the app
+        // exe; the framework-dependent publish does not.
+        return File.Exists(Path.Combine(appDir, "coreclr.dll"));
+    }
+
+    // Windows command-line quoting (per "Parsing C++ command-line arguments"):
+    // wrap in quotes, escape embedded quotes as \", and double any backslashes
+    // that precede a quote or the closing quote. The previous "" doubling is
+    // CSV-style and produces garbled arguments for the Windows parser.
+    private static string QuoteArgument(string arg)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                sb.Append(c);
+                continue;
+            }
+            if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2);
+                sb.Append("\\\"");
+                backslashes = 0;
+                continue;
+            }
+            backslashes = 0;
+            sb.Append(c);
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 
     private static bool IsDotNet9Installed()
@@ -116,9 +159,15 @@ static class Program
             };
             using var process = Process.Start(psi);
             if (process is null) return false;
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit(5000);
-            return output.Contains("Microsoft.NETCore.App 9.");
+            // Read asynchronously so the timeout below is meaningful:
+            // ReadToEnd() first would block indefinitely on a hung dotnet.
+            var readTask = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(5000))
+            {
+                try { process.Kill(); } catch { /* already exited */ }
+                return false;
+            }
+            return readTask.Result.Contains("Microsoft.NETCore.App 9.");
         }
         catch
         {

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using GroupTasker.Domain.Entities;
@@ -84,8 +85,14 @@ public partial class AppPickerViewModel : ViewModelBase
         return true;
     }
 
+    // Same tokenization as the flyout filter: split on path/name
+    // separators too, so "steam" matches "...\Steam\steam.exe" segments.
+    private static readonly char[] WordSeparators = { ' ', '-', '_', '/', '\\', '.', '(', ')', '[', ']', ':' };
+
     private static bool HasWordWithPrefix(string text, string prefix) =>
-        text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        text.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries)
+            .Any(word => word.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        || text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Any(word => word.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     [RelayCommand]
@@ -106,25 +113,34 @@ public partial class AppPickerViewModel : ViewModelBase
 
     /// <summary>Close the running instance of the given app (only valid for Running apps).</summary>
     [RelayCommand]
-    private void CloseApp(DiscoveredAppViewModel? app)
+    private async Task CloseAppAsync(DiscoveredAppViewModel? app)
     {
-        if (app is null) return;
+        // Guard: previously enabled for pinned/store entries too, so picking
+        // "Steam" in the list could kill every steam process by name.
+        if (app is null || !app.IsCloseable) return;
         var name = app.ProcessName ?? app.DisplayName;
+        var processName = app.ProcessName;
+        var windowHandle = app.Source.WindowHandle;
         try
         {
-            if (!string.IsNullOrEmpty(app.ProcessName))
+            // Off the UI thread: WaitForExit/Kill per process froze the picker.
+            await Task.Run(() =>
             {
-                foreach (var p in Process.GetProcessesByName(app.ProcessName))
+                if (!string.IsNullOrEmpty(processName))
                 {
-                    try { p.CloseMainWindow(); if (!p.WaitForExit(500)) p.Kill(); }
-                    catch { /* ignore individual process close failures */ }
+                    foreach (var p in Process.GetProcessesByName(processName))
+                    {
+                        using var proc = p;
+                        try { proc.CloseMainWindow(); if (!proc.WaitForExit(500)) proc.Kill(); }
+                        catch { /* ignore individual process close failures */ }
+                    }
                 }
-            }
-            else if (app.Source.WindowHandle != IntPtr.Zero)
-            {
-                // Win32 fallback: post WM_CLOSE to the window.
-                PostMessage(app.Source.WindowHandle, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
-            }
+                else if (windowHandle != IntPtr.Zero)
+                {
+                    // Win32 fallback: post WM_CLOSE to the window.
+                    PostMessage(windowHandle, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                }
+            });
             _logger.Information("Closed app {App} from picker", name);
         }
         catch (Exception ex)

@@ -78,4 +78,23 @@ public class WindowsShortcutServiceTests
         Assert.Equal(ShortcutType.StoreApp, s.Type);
         Assert.Equal("Publisher.App!Game", s.TargetPath);
     }
+
+    [Fact]
+    public void Resolve_BareAumi_IsStoreApp()
+    {
+        var s = _svc.Resolve("Publisher.App!Game");
+
+        Assert.Equal(ShortcutType.StoreApp, s.Type);
+        Assert.Equal("Publisher.App!Game", s.TargetPath);
+    }
+
+    // Regression: any path containing '!' was classified as a Store app
+    // and launched via explorer shell:appsFolder\<path>, which fails.
+    [Fact]
+    public void Resolve_PathContainingBang_IsNotStoreApp()
+    {
+        var s = _svc.Resolve(@"C:\Games!\tool");
+
+        Assert.NotEqual(ShortcutType.StoreApp, s.Type);
+    }
 }

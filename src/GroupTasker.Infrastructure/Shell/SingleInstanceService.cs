@@ -68,23 +68,28 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
 
     private static async Task<string?> ReadFramedStringAsync(Stream stream, CancellationToken ct)
     {
-        var header = new byte[4];
-        var read = await stream.ReadAsync(header.AsMemory(0, 4), ct).ConfigureAwait(false);
-        if (read != 4) return null;
-
-        var length = BitConverter.ToInt32(header, 0);
-        if (length <= 0 || length > MaxPayloadBytes) return null;
-
-        var buffer = new byte[length];
-        var got = 0;
-        while (got < length)
+        try
         {
-            var n = await stream.ReadAsync(buffer.AsMemory(got, length - got), ct).ConfigureAwait(false);
-            if (n == 0) return null;
-            got += n;
-        }
+            // ReadExactlyAsync, not a single ReadAsync: stream reads are not
+            // guaranteed to fill the buffer, so a fragmented 4-byte header
+            // (1-3 bytes in the first read) previously dropped the message
+            // and the pinned-shortcut click was silently lost.
+            var header = new byte[4];
+            await stream.ReadExactlyAsync(header.AsMemory(0, 4), ct).ConfigureAwait(false);
 
-        return Encoding.UTF8.GetString(buffer);
+            var length = BitConverter.ToInt32(header, 0);
+            if (length <= 0 || length > MaxPayloadBytes) return null;
+
+            var buffer = new byte[length];
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, length), ct).ConfigureAwait(false);
+
+            return Encoding.UTF8.GetString(buffer);
+        }
+        catch (EndOfStreamException)
+        {
+            // Client disconnected mid-message; nothing to show.
+            return null;
+        }
     }
 
     /// <summary>
@@ -97,10 +102,10 @@ public sealed class SingleInstanceService : IAsyncDisposable, IDisposable
         var log = logger ?? NullLogger.Instance;
         try
         {
-            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
-            client.Connect(1000);
             var payload = Encoding.UTF8.GetBytes(groupName);
             if (payload.Length > MaxPayloadBytes) return false;
+            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+            client.Connect(1000);
             var header = BitConverter.GetBytes(payload.Length);
             client.Write(header, 0, header.Length);
             client.Write(payload, 0, payload.Length);

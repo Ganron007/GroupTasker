@@ -19,6 +19,11 @@ public static class ShellUri
 
         var colon = value.IndexOf(':');
         if (colon <= 1) return false; // no colon, or a drive letter ("C:")
+        if (colon >= value.Length - 1) return false; // scheme with no opaque part ("steam:")
+
+        // RFC 3986 schemes must start with ALPHA; "123:foo"/".foo:bar" are
+        // not URIs (the old loop accepted digits/'+'/'-'/'.' at index 0).
+        if (!char.IsLetter(value[0])) return false;
 
         if (value.StartsWith(@"\\", StringComparison.Ordinal)) return false; // UNC
 

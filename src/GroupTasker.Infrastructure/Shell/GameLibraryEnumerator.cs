@@ -344,17 +344,44 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
 
     // ── Steam ───────────────────────────────────────────────────────
 
+    /// <summary>Steam install roots from the registry (HKCU SteamPath is the
+    /// canonical location for per-user installs, e.g. D:\Steam).</summary>
+    private static IEnumerable<string> GetSteamRootsFromRegistry()
+    {
+        var roots = new List<string>();
+        try
+        {
+            using var hkcu = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
+            if (hkcu?.GetValue("SteamPath") is string p && !string.IsNullOrWhiteSpace(p))
+                roots.Add(p);
+        }
+        catch { /* registry unavailable - Program Files probes still apply */ }
+
+        try
+        {
+            using var hklm = Registry.LocalMachine.OpenSubKey(@"Software\WOW6432Node\Valve\Steam");
+            if (hklm?.GetValue("InstallPath") is string p && !string.IsNullOrWhiteSpace(p))
+                roots.Add(p);
+        }
+        catch { /* ignore */ }
+
+        return roots;
+    }
+
     private static IEnumerable<DiscoveredApp> EnumerateSteamGames()
     {
         var libraryRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        string[] steamSteamapps =
-        [
-            Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam", "steamapps"),
-            Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam", "steamapps")
-        ];
+        // Registry SteamPath is canonical (Steam can live on D:\Steam etc.);
+        // the Program Files probes below miss custom installs entirely.
+        var roots = new List<string>();
+        foreach (var steamRoot in GetSteamRootsFromRegistry())
+            roots.Add(Path.Combine(steamRoot, "steamapps"));
+        roots.Add(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam", "steamapps"));
+        roots.Add(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam", "steamapps"));
+        string[] steamSteamapps = roots.ToArray();
 
         foreach (var root in steamSteamapps)
         {
@@ -389,15 +416,19 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             {
                 foreach (var acf in Directory.EnumerateFiles(root, "appmanifest_*.acf"))
                 {
-                    var text = File.ReadAllText(acf);
-                    var n = Regex.Match(text, "\"name\"\\s+\"([^\"]*)\"").Groups[1].Value;
-                    var d = Regex.Match(text, "\"installdir\"\\s+\"([^\"]*)\"").Groups[1].Value;
-                    var id = Path.GetFileNameWithoutExtension(acf)["appmanifest_".Length..];
-                    if (!string.IsNullOrEmpty(d))
+                    try
                     {
-                        namesByInstallDir[d] = n;
-                        appIdByInstallDir[d] = id;
+                        var text = File.ReadAllText(acf);
+                        var n = Regex.Match(text, "\"name\"\\s+\"([^\"]*)\"").Groups[1].Value;
+                        var d = Regex.Match(text, "\"installdir\"\\s+\"([^\"]*)\"").Groups[1].Value;
+                        var id = Path.GetFileNameWithoutExtension(acf)["appmanifest_".Length..];
+                        if (!string.IsNullOrEmpty(d))
+                        {
+                            namesByInstallDir[d] = n;
+                            appIdByInstallDir[d] = id;
+                        }
                     }
+                    catch { /* one unreadable manifest must not drop the rest */ }
                 }
             }
             catch { /* skip library */ }
@@ -450,7 +481,14 @@ public sealed class GameLibraryEnumerator : IGameLibraryEnumerator
             string? best = null;
             long bestSize = -1;
 
-            foreach (var exe in Directory.EnumerateFiles(gameDir, "*.exe", SearchOption.AllDirectories))
+            // IgnoreInaccessible: one locked subfolder must not abort the
+            // whole scan (and discard an already-found best candidate).
+            var enumOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true
+            };
+            foreach (var exe in Directory.EnumerateFiles(gameDir, "*.exe", enumOptions))
             {
                 var rel = Path.GetRelativePath(gameDir, exe);
                 if (JunkDirPrefixes.Any(d =>

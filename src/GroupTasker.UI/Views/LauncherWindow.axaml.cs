@@ -75,6 +75,12 @@ public partial class LauncherWindow : Window
 
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
+        // While typing in the filter box, keys belong to the textbox:
+        // OnFilterKeyDown owns Esc/Down/Enter (and marks them handled).
+        // Without this, Space typed mid-filter (e.g. "visual studio")
+        // bubbled here and launched the first shortcut.
+        if (FilterTextBox.IsFocused) return;
+
         if (e.Key == Key.Escape)
         {
             // If a filter is active, clear it; otherwise close. (The TextBox also handles

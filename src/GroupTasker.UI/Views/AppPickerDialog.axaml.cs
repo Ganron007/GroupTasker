@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml;
+using Avalonia.VisualTree;
 using GroupTasker.Domain.Interfaces;
 using GroupTasker.UI.ViewModels;
 
@@ -14,6 +17,22 @@ public partial class AppPickerDialog : Window
     public AppPickerDialog()
     {
         InitializeComponent();
+    }
+
+    /// <summary>Right-click: select the clicked row first, so the context menu
+    /// acts on that app — not on whatever happened to be selected before
+    /// (which could close the wrong running app).</summary>
+    private void OnListPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (DataContext is not AppPickerViewModel vm) return;
+        if (e.GetCurrentPoint(this).Properties.PointerUpdateKind != PointerUpdateKind.RightButtonPressed) return;
+
+        if (e.Source is Visual source
+            && source.GetVisualAncestors().OfType<ListBoxItem>().FirstOrDefault() is { } item
+            && item.Content is DiscoveredAppViewModel picked)
+        {
+            vm.SelectedApp = picked;
+        }
     }
 
     /// <summary>Double-click on an app in the list: add it to the group (same as the Add button).</summary>
@@ -39,6 +58,11 @@ public partial class AppPickerDialog : Window
         }
 
         vm.CloseRequested += OnCloseRequested;
+        // Closing via the window X button never raises CloseRequested, and
+        // ShowDialog would complete leaving tcs.Task hanging forever (the
+        // caller's AsyncRelayCommand never finishes). Complete as cancelled.
+        void OnClosed(object? sender, EventArgs e) => tcs.TrySetResult(null);
+        Closed += OnClosed;
         try
         {
             await ShowDialog(owner);
@@ -46,6 +70,7 @@ public partial class AppPickerDialog : Window
         finally
         {
             vm.CloseRequested -= OnCloseRequested;
+            Closed -= OnClosed;
         }
         return await tcs.Task;
     }

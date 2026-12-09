@@ -34,9 +34,11 @@ public partial class App : Avalonia.Application
     private IHotkeyService? _hotkeyService;
     private ITrayIconService? _trayService;
     private readonly Dictionary<Guid, LauncherWindow> _flyouts = [];
+    private readonly Dictionary<string, LauncherWindow> _unresolvedFlyouts = new(StringComparer.OrdinalIgnoreCase);
     private Window? _configuratorWindow;
     private IServiceProvider? _provider;
     private bool _trayMode;
+    private bool _hotkeySubscribed;
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
 
@@ -90,7 +92,7 @@ public partial class App : Avalonia.Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    private static IServiceProvider BuildServiceProvider()
+    private IServiceProvider BuildServiceProvider()
     {
         var services = new ServiceCollection();
 
@@ -164,7 +166,10 @@ public partial class App : Avalonia.Application
                 name,
                 sp.GetRequiredService<GroupService>(),
                 sp.GetRequiredService<IShortcutService>(),
-                sp.GetRequiredService<IShellGateway>()));
+                sp.GetRequiredService<IShellGateway>(),
+                // In-process configurator: spawning a second exe created a
+                // duplicate tray icon + hotkey registration in that process.
+                () => Dispatcher.UIThread.Post(ShowConfiguratorWindow)));
 
         return services.BuildServiceProvider();
     }
@@ -174,6 +179,8 @@ public partial class App : Avalonia.Application
         // No CLI arg = configurator mode. The launcher pipe is *launcher-only*; we don't
         // try to single-instance the configurator (multiple editor sessions are rare and
         // both go through the same atomic repository now).
+        // Assign settings here too, or flyout positions are never loaded/saved in this mode.
+        _settingsService = provider.GetRequiredService<LauncherSettingsService>();
         _configuratorWindow = new MainWindow
         {
             DataContext = provider.GetRequiredService<MainWindowViewModel>()
@@ -238,22 +245,31 @@ public partial class App : Avalonia.Application
     {
         if (_trayService is null || _provider is null) return;
 
-        var groups = await _provider.GetRequiredService<IGroupRepository>().GetAllAsync();
-        var settings = _provider.GetRequiredService<LauncherSettingsService>().Load();
-        var primaryId = settings.PrimaryGroupId;
-
-        var items = new List<TrayMenuItem>();
-        foreach (var g in groups)
+        try
         {
-            var isChecked = g.Id == primaryId;
-            items.Add(new TrayMenuItem(g.Name, "group:" + g.Id) { IsChecked = isChecked });
-        }
-        if (items.Count > 0)
-            items.Add(new TrayMenuItem("", "")); // separator
-        items.Add(new TrayMenuItem("Open", "open-configurator"));
-        items.Add(new TrayMenuItem("Exit", "quit"));
+            var groups = await _provider.GetRequiredService<IGroupRepository>().GetAllAsync();
+            var settings = _provider.GetRequiredService<LauncherSettingsService>().Load();
+            var primaryId = settings.PrimaryGroupId;
 
-        _trayService.SetMenu(items);
+            var items = new List<TrayMenuItem>();
+            foreach (var g in groups)
+            {
+                var isChecked = g.Id == primaryId;
+                items.Add(new TrayMenuItem(g.Name, "group:" + g.Id) { IsChecked = isChecked });
+            }
+            if (items.Count > 0)
+                items.Add(new TrayMenuItem("", "")); // separator
+            items.Add(new TrayMenuItem("Open", "open-configurator"));
+            items.Add(new TrayMenuItem("Exit", "quit"));
+
+            _trayService.SetMenu(items);
+        }
+        catch (Exception ex)
+        {
+            // async void: never let a menu refresh take the app down.
+            try { _provider.GetRequiredService<ILogger>().Error(ex, "Failed to refresh tray menu"); }
+            catch { /* logger unavailable; swallow */ }
+        }
     }
 
     private void OnTrayMenuAction(string actionKey)
@@ -266,6 +282,10 @@ public partial class App : Avalonia.Application
             }
             else if (actionKey == "quit")
             {
+                // The configurator's Closing handler hides to tray when
+                // CloseHidesToTray is set, which would swallow Shutdown.
+                if (_configuratorWindow is Views.MainWindow mw)
+                    mw.CloseHidesToTray = false;
                 if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
                     desktop.Shutdown();
             }
@@ -308,6 +328,13 @@ public partial class App : Avalonia.Application
             // shows up and is correctly restored.
             desktop.MainWindow = _configuratorWindow;
         }
+        else
+        {
+            // A flyout may currently be MainWindow (see ShowFlyout); always
+            // re-claim it so dialogs opened from the configurator get the
+            // right owner instead of a closed flyout.
+            desktop.MainWindow = _configuratorWindow;
+        }
 
         if (!_configuratorWindow.IsVisible)
             _configuratorWindow.Show();
@@ -321,23 +348,28 @@ public partial class App : Avalonia.Application
         if (_provider is null) return;
         var group = await _provider.GetRequiredService<IGroupRepository>().GetByIdAsync(groupId);
         if (group is not null)
-            await ShowFlyout(group.Name, _provider);
+            await ShowFlyout(group.Id.ToString("N"), _provider);
     }
 
     private void RegisterHotkeyIfConfigured()
     {
         if (_provider is null) return;
-        var settings = _provider.GetRequiredService<LauncherSettingsService>().Load();
-        if (settings.PrimaryGroupHotkey is null) return;
 
-        _hotkeyService = _provider.GetRequiredService<IHotkeyService>();
-        if (!_hotkeyService.TryRegister(settings.PrimaryGroupHotkey))
+        // Subscribe exactly once, unconditionally. Previously the handler
+        // was attached only after a successful startup registration, so a
+        // hotkey first configured in Settings (or whose startup combo was
+        // contested) registered with Win32 but had no subscriber: pressing
+        // it did nothing until restart.
+        _hotkeyService ??= _provider.GetRequiredService<IHotkeyService>();
+        if (!_hotkeySubscribed)
         {
-            _hotkeyService = null;
-            return;
+            _hotkeyService.HotkeyPressed += () => OpenPrimaryGroupFlyout();
+            _hotkeySubscribed = true;
         }
 
-        _hotkeyService.HotkeyPressed += () => OpenPrimaryGroupFlyout();
+        var settings = _provider.GetRequiredService<LauncherSettingsService>().Load();
+        if (settings.PrimaryGroupHotkey is not null)
+            _hotkeyService.TryRegister(settings.PrimaryGroupHotkey);
     }
 
     private void OpenPrimaryGroupFlyout()
@@ -352,7 +384,7 @@ public partial class App : Avalonia.Application
                 ? groups.FirstOrDefault(g => g.Id == id) ?? groups.FirstOrDefault()
                 : groups.FirstOrDefault();
             if (group is not null)
-                await ShowFlyout(group.Name, _provider);
+                await ShowFlyout(group.Id.ToString("N"), _provider);
         });
     }
 
@@ -396,10 +428,14 @@ public partial class App : Avalonia.Application
         }
 
         // Resolve the group so we know its id (AUMID + saved position).
+        // New pins pass the group Id (rename/duplicate-proof); legacy pins
+        // still pass the name, which keeps working as a fallback.
         var repo = provider.GetRequiredService<IGroupRepository>();
         var groups = await repo.GetAllAsync();
-        var group = groups.FirstOrDefault(g =>
-            g.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase));
+        var group = Guid.TryParse(groupName, out var requestedId)
+            ? groups.FirstOrDefault(g => g.Id == requestedId)
+            : groups.FirstOrDefault(g =>
+                g.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase));
 
         if (group is not null && _flyouts.TryGetValue(group.Id, out var open))
         {
@@ -409,9 +445,19 @@ public partial class App : Avalonia.Application
             return;
         }
 
+        // Unresolved requests (deleted group) previously stacked a new
+        // "(not found)" flyout on every click because they were never
+        // tracked. Focus the existing one instead.
+        if (group is null && _unresolvedFlyouts.TryGetValue(groupName, out var openUnresolved))
+        {
+            openUnresolved.Activate();
+            return;
+        }
+
         var factory = provider.GetRequiredService<Func<string, LauncherViewModel>>();
         var vm = factory(groupName);
         var flyout = new LauncherWindow { DataContext = vm };
+        vm.CloseRequested += (_, _) => flyout.Close();
 
         var groupId = group?.Id;
         var groupKey = groupId?.ToString("N");
@@ -419,19 +465,22 @@ public partial class App : Avalonia.Application
         // Position: this group's saved spot, else a staggered default so two
         // groups never stack on top of each other.
         var settings = _settingsService?.Load();
+        PixelPoint? chosen = null;
         if (groupKey is not null &&
             settings?.GroupPositions is { } positions &&
             positions.TryGetValue(groupKey, out var savedPos))
         {
-            flyout.Position = new PixelPoint(savedPos.X, savedPos.Y);
+            chosen = new PixelPoint(savedPos.X, savedPos.Y);
         }
-        else
-        {
-            var (x, y) = TaskbarHelper.GetDefaultPosition(320, 200);
-            x += _flyouts.Count * 32;
-            y += _flyouts.Count * 32;
-            flyout.Position = new PixelPoint(x, y);
-        }
+
+        var (defX, defY) = TaskbarHelper.GetDefaultPosition(320, 200);
+        chosen ??= new PixelPoint(defX + _flyouts.Count * 32, defY + _flyouts.Count * 32);
+
+        // A saved/staggered point can be off-screen after a monitor or
+        // resolution change; fall back to the clamped default.
+        flyout.Position = IsOnAnyScreen(chosen.Value, flyout)
+            ? chosen.Value
+            : new PixelPoint(defX, defY);
 
         if (groupId is not null)
         {
@@ -462,15 +511,39 @@ public partial class App : Avalonia.Application
 
         if (groupId is not null)
             _flyouts[groupId.Value] = flyout;
+        else
+            _unresolvedFlyouts[groupName] = flyout;
+
         flyout.Closed += (_, _) =>
         {
             if (groupId is not null)
                 _flyouts.Remove(groupId.Value);
+            else
+                _unresolvedFlyouts.Remove(groupName);
+
+            // Never leave a closed flyout as MainWindow: configurator
+            // dialogs use MainWindow as their owner and would break.
+            if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime lt
+                && lt.MainWindow == flyout)
+            {
+                lt.MainWindow = _configuratorWindow;
+            }
         };
 
-        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime lt)
-            lt.MainWindow = flyout;
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime lt2)
+            lt2.MainWindow = flyout;
 
         flyout.Show();
+    }
+
+    private static bool IsOnAnyScreen(PixelPoint point, Window window)
+    {
+        foreach (var screen in window.Screens.All)
+        {
+            var b = screen.Bounds;
+            if (point.X >= b.X && point.Y >= b.Y && point.X < b.X + b.Width && point.Y < b.Y + b.Height)
+                return true;
+        }
+        return false;
     }
 }

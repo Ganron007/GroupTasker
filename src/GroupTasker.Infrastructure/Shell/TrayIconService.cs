@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using GroupTasker.Domain.Interfaces;
@@ -154,10 +155,20 @@ internal sealed class TrayHostForm : Form
 
     /// <summary>
     /// How long a lone left-click waits for a second click before it is treated as a
-    /// single click. Roughly the Windows default double-click time (500ms) is too long
-    /// because the flyout would feel laggy, so we use a tighter 250ms.
+    /// single click. This must follow the user's OS double-click time: a hard-coded
+    /// 250ms turned legitimate slower double-clicks (accessibility settings up to
+    /// 1000ms+) into two single-clicks, so the configurator never appeared.
     /// </summary>
-    private const int DoubleClickDelayMs = 250;
+    private readonly int _doubleClickDelayMs = ResolveDoubleClickDelayMs();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
+
+    private static int ResolveDoubleClickDelayMs()
+    {
+        var osTime = (int)GetDoubleClickTime(); // 500ms by default
+        return osTime is <= 0 ? 500 : Math.Clamp(osTime, 200, 2000);
+    }
 
     private readonly System.Windows.Forms.Timer _clickTimer;
     /// <summary>Stopwatch stamp of the first click of a potential double-click, or -1 when idle.</summary>
@@ -174,7 +185,7 @@ internal sealed class TrayHostForm : Form
         StartPosition = FormStartPosition.Manual;
         Location = new Point(-32000, -32000);
 
-        _clickTimer = new System.Windows.Forms.Timer { Interval = DoubleClickDelayMs };
+        _clickTimer = new System.Windows.Forms.Timer { Interval = _doubleClickDelayMs };
         _clickTimer.Tick += OnClickTimerTick;
     }
 
@@ -210,7 +221,7 @@ internal sealed class TrayHostForm : Form
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_pendingClickStamp >= 0 &&
             System.Diagnostics.Stopwatch.GetElapsedTime(_pendingClickStamp, now)
-                < TimeSpan.FromMilliseconds(DoubleClickDelayMs))
+                < TimeSpan.FromMilliseconds(_doubleClickDelayMs))
         {
             // Second click of a double-click: cancel the queued single-click and
             // run the double-click action instead.
@@ -268,6 +279,12 @@ internal sealed class TrayHostForm : Form
         if (_menu is null) return;
 
         _menu.SuspendLayout();
+        try
+        {
+        // Dispose replaced items: a fresh set is built on every refresh,
+        // and Clear() alone leaks the WinForms handles.
+        foreach (ToolStripItem old in _menu.Items)
+            old.Dispose();
         _menu.Items.Clear();
         _actionKeys.Clear();
 
@@ -308,8 +325,11 @@ internal sealed class TrayHostForm : Form
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
         };
         _menu.Items.Add(exitItem);
-
-        _menu.ResumeLayout();
+        }
+        finally
+        {
+            _menu.ResumeLayout();
+        }
     }
 
     private static Icon LoadIcon()

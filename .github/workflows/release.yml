@@ -31,6 +31,16 @@ jobs:
       - name: Test
         run: dotnet test GroupTasker.sln --configuration Release --no-build --verbosity normal
 
+      # The tag must match Directory.Build.props, or the release ships
+      # binaries whose embedded version disagrees with the release name.
+      - name: Verify tag matches version
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $props = [xml](Get-Content Directory.Build.props)
+          $version = $props.Project.PropertyGroup.VersionPrefix
+          if ($tag -ne $version) { throw "Tag v$tag does not match Directory.Build.props VersionPrefix $version" }
+          Write-Host "Version $version matches tag."
+
       # Do NOT pass --no-build here: the Build step above does not target
       # win-x64, so a RID-specific publish has no app outputs to copy and fails
       # with MSB3030. Let publish build with the requested RID instead.

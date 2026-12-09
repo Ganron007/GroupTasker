@@ -66,18 +66,29 @@ public sealed class JsonGroupRepository : IGroupRepository
         // must NOT bump timestamps — that used to make a round-trip non-idempotent.
 
         var dir = GetGroupDir(group.Id);
-        Directory.CreateDirectory(dir);
         var finalPath = Path.Combine(dir, "group.json");
 
         var sem = GetLockFor(group.Id);
         await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var tmpPath = finalPath + ".tmp";
-            var json = JsonSerializer.Serialize(group, JsonOptions);
-            await File.WriteAllTextAsync(tmpPath, json, ct).ConfigureAwait(false);
-            // Atomic swap so partial writes can never leave a half-written group.json behind.
-            File.Move(tmpPath, finalPath, overwrite: true);
+            // CreateDirectory inside the lock: a concurrent DeleteAsync used
+            // to be able to remove the directory between creation and lock.
+            Directory.CreateDirectory(dir);
+            // Unique tmp name per write: the per-group lock is process-local,
+            // so two processes saving the same group must not share one .tmp.
+            var tmpPath = finalPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                var json = JsonSerializer.Serialize(group, JsonOptions);
+                await File.WriteAllTextAsync(tmpPath, json, ct).ConfigureAwait(false);
+                // Atomic swap so partial writes can never leave a half-written group.json behind.
+                File.Move(tmpPath, finalPath, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best effort */ }
+            }
         }
         finally
         {
@@ -85,20 +96,31 @@ public sealed class JsonGroupRepository : IGroupRepository
         }
     }
 
-    public Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
+    public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
     {
-        var dir = GetGroupDir(id);
-        if (!Directory.Exists(dir)) return Task.FromResult(false);
-
+        // Take the same per-group lock as SaveAsync: previously delete ran
+        // unlocked, so a save in flight could resurrect the group, fail on
+        // the disappearing directory, or race File.Move.
+        var sem = GetLockFor(id);
+        await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ct.ThrowIfCancellationRequested();
+            var dir = GetGroupDir(id);
+            if (!Directory.Exists(dir)) return false;
+
             Directory.Delete(dir, recursive: true);
-            return Task.FromResult(true);
+            return true;
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to delete group {GroupId}", id);
-            return Task.FromResult(false);
+            return false;
+        }
+        finally
+        {
+            sem.Release();
         }
     }
 

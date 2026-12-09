@@ -186,4 +186,116 @@ public class GroupServiceTests : IDisposable
         Assert.Equal(@"C:\icons\my.ico", reloaded!.CustomIconPath);
         Assert.Equal("#FF6B6B", reloaded.AccentColor);
     }
+
+    private async Task<string> WriteImportFileAsync(string json)
+    {
+        var path = Path.Combine(_root, $"import-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(path, json);
+        return path;
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_CamelCaseBackup_ImportsRealGroups()
+    {
+        // camelCase (repository-style) backups previously deserialized to
+        // default "New Group" shells with zero shortcuts, silently.
+        var groupId = Guid.NewGuid();
+        var shortcutId = Guid.NewGuid();
+        var json = $$"""
+            [
+              {
+                "id": "{{groupId}}",
+                "name": "Camel Tools",
+                "shortcuts": [
+                  { "id": "{{shortcutId}}", "sourcePath": "C:\\Apps\\a.exe", "displayName": "A", "type": "Application" }
+                ]
+              }
+            ]
+            """;
+        var file = await WriteImportFileAsync(json);
+
+        var count = await _svc.ImportGroupsAsync(file);
+
+        Assert.Equal(1, count);
+        var imported = await _svc.GetGroupAsync(groupId);
+        Assert.NotNull(imported);
+        Assert.Equal("Camel Tools", imported!.Name);
+        var shortcut = Assert.Single(imported.Shortcuts);
+        Assert.Equal("A", shortcut.DisplayName);
+        Assert.Equal(0, shortcut.SortOrder);
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_NullShortcuts_IsCoalescedNotPoisoned()
+    {
+        var groupId = Guid.NewGuid();
+        var json = $$"""[ { "Id": "{{groupId}}", "Name": "Empty", "Shortcuts": null } ]""";
+        var file = await WriteImportFileAsync(json);
+
+        var count = await _svc.ImportGroupsAsync(file);
+
+        Assert.Equal(1, count);
+        var imported = await _svc.GetGroupAsync(groupId);
+        Assert.NotNull(imported);
+        Assert.NotNull(imported!.Shortcuts);
+        Assert.Empty(imported.Shortcuts);
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_NullGroupEntry_ThrowsAndSavesNothing()
+    {
+        var file = await WriteImportFileAsync("[ null ]");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => _svc.ImportGroupsAsync(file));
+        Assert.Empty(_repo.Store);
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_NullShortcutEntries_AreDroppedNotPoisoned()
+    {
+        // Group.Shortcuts coalesces null elements on load, so the imported
+        // group is usable (empty) instead of crashing every later load.
+        var groupId = Guid.NewGuid();
+        var json = $$"""[ { "Id": "{{groupId}}", "Name": "Bad", "Shortcuts": [ null ] } ]""";
+        var file = await WriteImportFileAsync(json);
+
+        var count = await _svc.ImportGroupsAsync(file);
+
+        Assert.Equal(1, count);
+        var imported = await _svc.GetGroupAsync(groupId);
+        Assert.NotNull(imported);
+        Assert.Empty(imported!.Shortcuts);
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_DuplicateGroupIds_ThrowsAndSavesNothing()
+    {
+        var groupId = Guid.NewGuid();
+        var json = $$"""
+            [
+              { "Id": "{{groupId}}", "Name": "One", "Shortcuts": [] },
+              { "Id": "{{groupId}}", "Name": "Two", "Shortcuts": [] }
+            ]
+            """;
+        var file = await WriteImportFileAsync(json);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => _svc.ImportGroupsAsync(file));
+        Assert.Empty(_repo.Store);
+    }
+
+    [Fact]
+    public async Task ImportGroupsAsync_UndefinedShortcutType_ThrowsAndSavesNothing()
+    {
+        var groupId = Guid.NewGuid();
+        var shortcutId = Guid.NewGuid();
+        var json = $$"""
+            [ { "Id": "{{groupId}}", "Name": "Bad", "Shortcuts": [
+                { "Id": "{{shortcutId}}", "SourcePath": "a.exe", "DisplayName": "A", "Type": 99 }
+            ] } ]
+            """;
+        var file = await WriteImportFileAsync(json);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => _svc.ImportGroupsAsync(file));
+        Assert.Empty(_repo.Store);
+    }
 }

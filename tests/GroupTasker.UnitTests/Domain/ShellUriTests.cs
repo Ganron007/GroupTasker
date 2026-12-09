@@ -18,6 +18,9 @@ public class ShellUriTests
     [InlineData("", false)]
     [InlineData("Foo!Bar", false)]
     [InlineData("C:", false)]
+    [InlineData("123:foo", false)] // scheme must start with a letter (RFC 3986)
+    [InlineData(".foo:bar", false)]
+    [InlineData("steam:", false)] // empty opaque part
     public void LooksLikeUri_DetectsUriSchemes(string input, bool expected)
     {
         Assert.Equal(expected, ShellUri.LooksLikeUri(input));

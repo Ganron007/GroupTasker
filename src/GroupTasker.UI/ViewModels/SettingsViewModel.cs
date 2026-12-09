@@ -51,7 +51,10 @@ public partial class SettingsViewModel : ViewModelBase
         PrimaryGroupId = settings.PrimaryGroupId?.ToString();
         HotkeyText = settings.PrimaryGroupHotkey?.ToString() ?? string.Empty;
         ShowInTray = settings.ShowInTray ?? true;
-        StartWithWindows = settings.StartWithWindows ?? false;
+        // Registry is the truth for auto-start; the settings file has
+        // historically been saved claiming a state the registry write
+        // never achieved.
+        StartWithWindows = StartupService.IsAutoStartEnabled();
 
         var groups = await _repository.GetAllAsync();
         AvailableGroups = new ObservableCollection<GroupOption>(
@@ -86,42 +89,43 @@ public partial class SettingsViewModel : ViewModelBase
         }
         settings.PrimaryGroupHotkey = newHotkey;
 
-        // Tray + auto-start
+        // Tray + auto-start. previousAutoStart is the persisted value —
+        // only touch the registry when the user actually changed the
+        // toggle, and never persist a state the registry rejected.
+        var previousAutoStart = settings.StartWithWindows ?? false;
         settings.ShowInTray = ShowInTray;
         settings.StartWithWindows = StartWithWindows;
 
-        // Try the registry write BEFORE saving settings, so a failure doesn't leave
-        // the on-disk settings claiming auto-start is enabled when it isn't.
-        if (StartWithWindows && !StartupService.SetAutoStart(true))
+        string? autoStartError = null;
+        if (previousAutoStart != StartWithWindows && !StartupService.SetAutoStart(StartWithWindows))
         {
-            _settingsService.Save(settings);
-            ErrorMessage = "Settings saved, but failed to enable Start with Windows. The registry write was blocked — try running as administrator or check the registry permissions.";
-            return;
-        }
-        if (!StartWithWindows && !StartupService.SetAutoStart(false))
-        {
-            _settingsService.Save(settings);
-            ErrorMessage = "Settings saved, but failed to disable Start with Windows. The registry write was blocked — you may need to remove the HKCU entry manually.";
-            return;
+            settings.StartWithWindows = previousAutoStart;
+            autoStartError = StartWithWindows
+                ? "Settings saved, but failed to enable Start with Windows. The registry write was blocked — try running as administrator or check the registry permissions."
+                : "Settings saved, but failed to disable Start with Windows. The registry write was blocked — you may need to remove the HKCU entry manually.";
         }
 
         // Persist
         _settingsService.Save(settings);
         _logger.Information("Settings updated: PrimaryGroupId={PrimaryGroupId}, Hotkey={Hotkey}, ShowInTray={ShowInTray}, StartWithWindows={StartWithWindows}",
-            primaryId, newHotkey?.ToString() ?? "(none)", ShowInTray, StartWithWindows);
+            primaryId, newHotkey?.ToString() ?? "(none)", ShowInTray, settings.StartWithWindows);
 
-        // Re-register hotkey on the running service
+        // Re-register hotkey on the running service — attempted even when
+        // the auto-start write failed, so the on-disk and active hotkeys
+        // don't silently diverge.
+        string? hotkeyError = null;
         _hotkeyService.Unregister();
-        if (newHotkey is not null)
+        if (newHotkey is not null && !_hotkeyService.TryRegister(newHotkey))
         {
-            if (!_hotkeyService.TryRegister(newHotkey))
-            {
-                ErrorMessage = $"Saved, but could not register hotkey '{newHotkey}' — it may be in use by another app. Disable it there and try again.";
-                return;
-            }
+            hotkeyError = $"Saved, but could not register hotkey '{newHotkey}' — it may be in use by another app. Disable it there and try again.";
         }
 
-        StatusMessage = "Settings saved.";
+        ErrorMessage = hotkeyError is not null && autoStartError is not null
+            ? hotkeyError + " " + autoStartError
+            : hotkeyError ?? autoStartError;
+
+        if (ErrorMessage is null)
+            StatusMessage = "Settings saved.";
     }
 }
 
