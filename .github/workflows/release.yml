@@ -76,12 +76,19 @@ jobs:
           Compress-Archive -Path ./publish/GroupTasker-self-contained/* -DestinationPath "./publish/GroupTasker-$tag-win-x64.zip" -Force
           Get-FileHash "./publish/GroupTasker-$tag-win-x64.zip" -Algorithm MD5 | ForEach-Object { Set-Content -Path "./publish/GroupTasker-$tag-win-x64.zip.md5" -Value ($_.Hash.ToLower() + "  GroupTasker-$tag-win-x64.zip") }
 
+      # Release notes come from the tagged commit's message (maintainer-written),
+      # NOT GitHub's auto-generated "Full Changelog" comparison link.
+      - name: Prepare release notes
+        run: |
+          git log -1 --pretty=%B > ./publish/release-notes.md
+          Get-Content ./publish/release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: GroupTasker ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: ./publish/release-notes.md
           fail_on_unmatched_files: true
           files: |
             ./publish/GroupTasker-${{ github.ref_name }}-win-x64.zip
